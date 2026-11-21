@@ -1,0 +1,185 @@
+<template>
+  <GameDialog
+    :open="open"
+    title="匹配游戏资料"
+    :description="importMode ? `“${game?.title ?? ''}”已导入。请选择对应的作品，随后更新名称、封面和中文资料。` : '核对标题、开发商与发行日期，选择对应的作品。'"
+    eyebrow="METADATA MATCH"
+    size="large"
+    :close-disabled="applying"
+    @close="emit('close')"
+  >
+    <p v-if="importProgress" class="gl-footer-note gl-import-progress">{{ importProgress }}</p>
+    <form class="gl-metadata-search" @submit.prevent="search">
+      <label class="gl-field gl-metadata-query">
+        <span>搜索关键词</span>
+        <div class="gl-input-with-action">
+          <input v-model.trim="query" data-autofocus autocomplete="off" required :disabled="applying" placeholder="输入游戏标题或原名" />
+          <button type="submit" class="gl-primary-button" :disabled="applying || searching || !query.trim()" :aria-busy="searching">
+            <span v-if="searching" class="gl-spinner gl-spinner--small"></span><AppIcon v-else name="search" :size="15" />{{ searching ? '搜索中' : '搜索' }}
+          </button>
+        </div>
+      </label>
+      <label class="gl-field gl-metadata-source">
+        <span>资料来源</span>
+        <select v-model="source" :disabled="applying">
+          <option value="all">全部来源</option>
+          <option value="bangumi">Bangumi</option>
+          <option value="vndb">VNDB</option>
+        </select>
+      </label>
+    </form>
+
+    <div class="gl-metadata-results" aria-live="polite">
+      <div v-if="searching" class="gl-dialog-loading">
+        <span class="gl-spinner"></span>
+        <strong>正在查询资料库</strong>
+        <p>候选结果返回后需要由你手动确认。</p>
+      </div>
+      <div v-else-if="error" class="gl-dialog-error" role="alert">
+        <AppIcon name="alert" :size="20" />
+        <div><strong>搜索失败</strong><p>{{ error }}</p></div>
+      </div>
+      <div v-else-if="searched && !candidates.length" class="gl-dialog-loading">
+        <span class="gl-empty-icon"><AppIcon name="search" :size="23" /></span>
+        <strong>没有找到候选资料</strong>
+        <p>尝试作品原名、补充系列名，或切换资料来源。</p>
+      </div>
+      <div v-else-if="candidates.length" class="gl-candidate-list" role="radiogroup" aria-label="候选游戏资料">
+        <button
+          v-for="candidate in candidates"
+          :key="`${candidate.source}-${candidate.sourceId}`"
+          type="button"
+          class="gl-candidate"
+          :class="{ 'is-selected': selected?.source === candidate.source && selected.sourceId === candidate.sourceId }"
+          role="radio"
+          :aria-checked="selected?.source === candidate.source && selected.sourceId === candidate.sourceId"
+          :disabled="applying"
+          @click="selected = candidate"
+        >
+          <span class="gl-candidate-radio" aria-hidden="true"><span></span></span>
+          <span class="gl-candidate-image">
+            <img v-if="candidate.coverUrl && !brokenImages.has(candidate.coverUrl)" :src="candidate.coverUrl" alt="" @error="markBroken(candidate.coverUrl)" />
+            <AppIcon v-else name="image" :size="22" />
+          </span>
+          <span class="gl-candidate-copy">
+            <span class="gl-candidate-topline">
+              <span class="gl-source-chip" :class="`gl-source-chip--${candidate.source}`">{{ candidate.source === 'bangumi' ? 'Bangumi' : 'VNDB' }}</span>
+              <span v-if="candidate.score !== null" class="gl-candidate-score">★ {{ candidate.score.toFixed(1) }}</span>
+            </span>
+            <strong>{{ candidate.title }}</strong>
+            <small v-if="candidate.originalTitle">{{ candidate.originalTitle }}</small>
+            <span class="gl-candidate-meta">{{ [candidate.developer, candidate.releaseDate].filter(Boolean).join(' · ') || '资料未注明开发商与日期' }}</span>
+            <span v-if="candidate.description" class="gl-candidate-description">{{ candidate.description }}</span>
+            <span v-if="candidate.tags.length" class="gl-candidate-tags">
+              <span v-for="tag in candidate.tags.slice(0, 4)" :key="`${getTagOriginalName(tag)}:${tag.source ?? candidate.source}`" :title="getTagOriginalName(tag)">{{ getTagDisplayName(tag, preferences.gameTagTranslation) }}</span>
+            </span>
+          </span>
+        </button>
+      </div>
+      <div v-else class="gl-dialog-loading">
+        <span class="gl-empty-icon"><AppIcon name="sparkles" :size="23" /></span>
+        <strong>从标题开始匹配</strong>
+        <p>搜索 Bangumi 与 VNDB，核对标题、开发商和发行日期后再选择。</p>
+      </div>
+    </div>
+
+    <p v-if="applyError" class="gl-form-error" role="alert"><AppIcon name="alert" :size="15" />{{ applyError }}</p>
+
+    <template #footer>
+      <div class="gl-dialog-footer-split">
+        <p class="gl-footer-note">{{ selected ? `已选择：${selected.title}` : '尚未选择候选资料' }}</p>
+        <div>
+          <button type="button" class="gl-secondary-button" :disabled="applying" @click="emit('close')">{{ importMode ? '跳过此游戏' : '取消' }}</button>
+          <button type="button" class="gl-primary-button" :disabled="!selected || applying || searching" :aria-busy="applying" @click="apply">
+            <span v-if="applying" class="gl-spinner gl-spinner--small"></span>{{ applying ? '更新封面与中文资料中' : '应用所选资料' }}
+          </button>
+        </div>
+      </div>
+    </template>
+  </GameDialog>
+</template>
+
+<script setup lang="ts">
+import { reactive, ref, watch } from 'vue'
+import { searchGameMetadata } from '../../api/games'
+import { usePreferencesStore } from '../../stores/preferences'
+import type { Game, MetadataCandidate } from '../../types/game'
+import { getTagDisplayName, getTagOriginalName } from '../../utils/game-library'
+import AppIcon from '../AppIcon.vue'
+import GameDialog from './GameDialog.vue'
+
+const props = defineProps<{
+  open: boolean
+  game: Game | null
+  applying: boolean
+  applyError: string
+  importMode?: boolean
+  importProgress?: string
+  initialQuery?: string
+  initialCandidates?: MetadataCandidate[]
+}>()
+const preferences = usePreferencesStore()
+
+const emit = defineEmits<{
+  (event: 'close'): void
+  (event: 'apply', candidate: MetadataCandidate): void
+  (event: 'search'): void
+}>()
+
+const query = ref('')
+const source = ref<'all' | 'bangumi' | 'vndb'>('all')
+const candidates = ref<MetadataCandidate[]>([])
+const selected = ref<MetadataCandidate | null>(null)
+const searching = ref(false)
+const searched = ref(false)
+const error = ref('')
+const brokenImages = reactive(new Set<string>())
+let searchGeneration = 0
+
+watch(() => [props.open, props.game?.id], () => {
+  searchGeneration += 1
+  searching.value = false
+  if (!props.open) return
+  query.value = props.initialQuery || props.game?.originalTitle || props.game?.title || ''
+  source.value = 'all'
+  candidates.value = props.initialCandidates ? [...props.initialCandidates] : []
+  selected.value = null
+  searched.value = !!props.initialCandidates
+  error.value = ''
+  brokenImages.clear()
+}, { immediate: true })
+
+watch([query, source], () => {
+  searchGeneration += 1
+  searching.value = false
+  selected.value = null
+  candidates.value = []
+  searched.value = false
+  error.value = ''
+}, { flush: 'sync' })
+
+async function search() {
+  if (props.applying || searching.value || !query.value.trim()) return
+  emit('search')
+  searching.value = true
+  searched.value = true
+  error.value = ''
+  selected.value = null
+  candidates.value = []
+  const generation = ++searchGeneration
+  try {
+    const result = await searchGameMetadata(query.value.trim(), source.value)
+    if (generation === searchGeneration && props.open) candidates.value = result
+  } catch (cause) {
+    if (generation === searchGeneration) error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (generation === searchGeneration) searching.value = false
+  }
+}
+
+function apply() {
+  if (selected.value && !props.applying) emit('apply', selected.value)
+}
+
+function markBroken(url: string) { brokenImages.add(url) }
+</script>

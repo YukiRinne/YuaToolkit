@@ -1,0 +1,13 @@
+{
+  "id": "assetstudio",
+  "name": "AssetStudio 汉化版",
+  "category": "解包工具",
+  "description": "Unity 资源浏览与导出工具，支持纹理、模型、音频与动画；默认使用 .NET 8 版本。",
+  "version": "1.36.00",
+  "icon": "icon.png",
+  "executable": "net8.0-windows/AssetStudio.GUI.exe",
+  "args": [],
+  "workingDir": "net8.0-windows",
+  "runAsAdmin": false,
+  "enabled": true
+}

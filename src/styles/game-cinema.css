@@ -1,0 +1,640 @@
+/* Cinema proportions and motion adapted from Gal Launcher, commit
+   21dfa5497d622b4d2aa5416a8952319c1e1bd73f. See public/third-party-notices/gal-launcher.txt.
+   All interface surfaces and accents use the shared YuaToolkit theme. */
+
+.gl-library {
+  --gl-glass: var(--surface-glass);
+}
+
+.gl-library .gl-search-box {
+  width: auto;
+  min-width: 120px;
+  max-width: 430px;
+  flex: 1 1 230px;
+  border-radius: 999px;
+}
+
+.gl-filter-menu,
+.gl-action-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.gl-filter-menu > summary,
+.gl-action-menu > summary {
+  list-style: none;
+}
+
+.gl-filter-menu > summary::-webkit-details-marker,
+.gl-action-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.gl-filter-summary {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.gl-filter-summary:hover,
+.gl-filter-menu[open] .gl-filter-summary {
+  background: var(--surface-hover);
+  color: var(--primary);
+  border-color: var(--primary-border);
+}
+
+.gl-filter-count {
+  min-width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--gl-on-primary, #ffffff);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.gl-filter-popover,
+.gl-action-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 258px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+  backdrop-filter: var(--blur);
+  color: var(--text);
+  box-shadow: var(--shadow-lg), var(--glass-highlight);
+  z-index: 35;
+}
+
+.gl-filter-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.gl-filter-heading strong {
+  font-size: 12px;
+}
+
+.gl-filter-heading > span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.gl-filter-popover .gl-compact-select {
+  width: 100%;
+  height: 38px;
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 0 10px;
+  border-color: var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.gl-filter-popover .gl-compact-select > span {
+  min-width: 52px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.gl-filter-popover .gl-compact-select select {
+  min-width: 0;
+  max-width: none;
+  flex: 1;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.gl-filter-popover select option {
+  background: var(--surface-elevated);
+  color: var(--text);
+}
+
+.gl-filter-popover .gl-filter-toggle {
+  width: 100%;
+  height: 38px;
+  justify-content: flex-start;
+  margin-top: 8px;
+  padding: 0 12px;
+  background: var(--surface-soft);
+}
+
+.gl-filter-popover .gl-filter-toggle.active {
+  color: var(--primary);
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.gl-action-popover {
+  padding: 6px;
+}
+
+.gl-action-popover button {
+  color: var(--text);
+}
+
+.gl-action-popover button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.gl-action-popover small {
+  color: var(--text-secondary);
+}
+
+/* Cinema mode floating controls with shared glass tokens */
+.gl-library.gl-library--cinema {
+  background: transparent;
+}
+
+.gl-library--cinema .gl-library-body {
+  background: transparent;
+}
+
+.gl-library--cinema .gl-toolbar {
+  position: relative;
+  z-index: 30;
+  border: 0;
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+.gl-library--cinema .gl-toolbar-row {
+  min-height: 68px;
+  padding: 12px clamp(16px, 2vw, 28px);
+}
+
+.gl-library--cinema .gl-view-tabs,
+.gl-library--cinema .gl-search-box,
+.gl-library--cinema .gl-filter-summary,
+.gl-library--cinema .gl-toolbar-actions {
+  border: 1px solid var(--border);
+  background: var(--gl-glass);
+  backdrop-filter: var(--blur);
+  box-shadow: var(--shadow-sm), var(--glass-highlight);
+}
+
+.gl-library--cinema .gl-view-tabs {
+  border-radius: 999px;
+  padding: 4px;
+  gap: 2px;
+}
+
+.gl-library--cinema .gl-view-tabs button {
+  min-height: 28px;
+  gap: 6px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.gl-library--cinema .gl-view-tabs button.active {
+  color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: none;
+}
+
+.gl-library--cinema .gl-search-box {
+  height: 38px;
+}
+
+.gl-library--cinema .gl-search-box:focus-within {
+  background: var(--surface-elevated);
+  border-color: var(--primary);
+}
+
+.gl-library--cinema .gl-toolbar-actions {
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  margin-left: auto;
+}
+
+.gl-library--cinema .gl-toolbar-actions .gl-icon-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+}
+
+.gl-library--cinema .gl-stage-layout {
+  --gl-rail-height: clamp(158px, 27vh, 248px);
+  background: transparent;
+}
+
+.gl-library--cinema .gl-stage {
+  overflow: hidden;
+  background: transparent;
+}
+
+.gl-library--cinema .gl-stage-meta {
+  top: clamp(34px, 6vh, 70px);
+  right: clamp(20px, 3vw, 48px);
+  left: auto;
+  z-index: 3;
+  gap: 8px;
+}
+
+.gl-library--cinema .gl-stage-detail-button,
+.gl-library--cinema .gl-status-chip,
+.gl-library--cinema .gl-live-chip,
+.gl-library--cinema .gl-favorite-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--gl-glass);
+  color: var(--text);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
+}
+
+.gl-library--cinema .gl-stage-detail-button {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.gl-library--cinema .gl-stage-detail-button:hover {
+  color: var(--primary);
+  background: var(--surface-elevated);
+  border-color: var(--primary-border);
+}
+
+.gl-library--cinema .gl-status-chip,
+.gl-library--cinema .gl-live-chip {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.gl-library--cinema .gl-favorite-button {
+  width: 34px;
+  height: 34px;
+}
+
+.gl-library--cinema .gl-favorite-button.is-favorite {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+  background: var(--danger-soft);
+}
+
+.gl-library--cinema .gl-stage-main {
+  left: clamp(20px, 3vw, 56px);
+  right: clamp(28px, 5vw, 80px);
+  bottom: clamp(24px, 5vh, 64px);
+  gap: 24px;
+  z-index: 2;
+}
+
+.gl-library--cinema .gl-stage-copy {
+  max-width: min(700px, 52%);
+  text-shadow: 0 3px 16px rgba(0, 0, 0, 0.55);
+  animation: gl-title-in 260ms ease both;
+}
+
+.gl-library--cinema .gl-stage-kicker {
+  margin: 0 0 10px;
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.gl-library--cinema .gl-stage-copy h1 {
+  margin: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  color: #ffffff;
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+  font-size: clamp(30px, 4vw, 58px);
+  font-weight: 750;
+  line-height: 1.08;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.gl-library--cinema .gl-stage-original {
+  margin-top: 8px;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gl-library--cinema .gl-stage-subline {
+  margin-top: 12px;
+}
+
+.gl-library--cinema .gl-stage-playtime {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 11px;
+}
+
+.gl-library--cinema .gl-stage-actions {
+  width: 148px;
+  padding: 0;
+  margin-bottom: 24px;
+}
+
+.gl-library--cinema .gl-launch-button {
+  width: 148px;
+  min-height: 50px;
+  padding: 0 24px;
+  gap: 10px;
+  border: 1px solid var(--primary-border);
+  border-radius: 999px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface-elevated) 92%, var(--primary-soft));
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(14px);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.gl-library--cinema .gl-launch-button:hover:not(:disabled) {
+  transform: translateY(-2px);
+  background: var(--surface-elevated);
+  border-color: var(--primary);
+}
+
+.gl-library--cinema .gl-launch-button.is-running {
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: var(--success);
+}
+
+/* Portrait covers and bottom scrollbar follow CinemaLayout's shelf. */
+.gl-library--cinema .gl-cover-rail {
+  z-index: 7;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 8px;
+  gap: 6px;
+  padding: 0 28px 12px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.gl-library--cinema .gl-cover-rail-track {
+  gap: 16px;
+  padding: 10px 12px 6px 4px;
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+}
+
+.gl-library--cinema .gl-cover-rail-track::-webkit-scrollbar {
+  display: none;
+}
+
+.gl-library--cinema .gl-rail-card {
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  height: 100%;
+  aspect-ratio: 3 / 4;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface) 28%, transparent);
+  filter: brightness(0.92) saturate(0.95);
+  box-shadow: var(--shadow);
+  transform-origin: center bottom;
+  scroll-snap-align: start;
+}
+
+.gl-library--cinema .gl-rail-card:hover {
+  transform: translateY(-5px);
+  filter: brightness(1) saturate(1);
+  border-color: var(--primary-border);
+}
+
+.gl-library--cinema .gl-rail-card.is-selected {
+  transform: translateY(-6px);
+  filter: brightness(1.04) saturate(1.05);
+  border: 2px solid var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft), var(--shadow-lg);
+}
+
+.gl-library--cinema .gl-rail-card .gl-artwork img {
+  transition: transform 400ms ease;
+}
+
+.gl-library--cinema .gl-rail-card:hover .gl-artwork img {
+  transform: scale(1.04);
+}
+
+.gl-library--cinema .gl-rail-title {
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.gl-library--cinema .gl-rail-arrow {
+  position: absolute;
+  z-index: 5;
+  top: 45%;
+  width: 30px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--gl-glass);
+  color: var(--text);
+  transform: translateY(-50%);
+  backdrop-filter: blur(12px);
+}
+
+.gl-library--cinema .gl-rail-arrow--left {
+  left: 2px;
+}
+
+.gl-library--cinema .gl-rail-arrow--right {
+  right: 2px;
+}
+
+.gl-library--cinema .gl-rail-arrow:hover:not(:disabled) {
+  color: var(--primary);
+  background: var(--surface-elevated);
+}
+
+.gl-library--cinema .gl-rail-arrow:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.gl-library--cinema .gl-rail-fade {
+  display: none;
+}
+
+.gl-library--cinema .gl-rail-scrollbar {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 30%, transparent);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.gl-library--cinema .gl-rail-scrollbar.is-disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.gl-library--cinema .gl-rail-scrollbar-thumb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--primary) 72%, var(--surface));
+  box-shadow: var(--shadow-sm);
+  cursor: grab;
+  touch-action: none;
+}
+
+.gl-library--cinema .gl-rail-scrollbar-thumb:active {
+  cursor: grabbing;
+}
+
+@keyframes gl-title-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 960px) {
+  .gl-library--cinema .gl-toolbar-row {
+    gap: 7px;
+    padding-right: 16px;
+    padding-left: 16px;
+  }
+
+  .gl-library--cinema .gl-view-tabs button {
+    padding: 0 9px;
+  }
+
+  .gl-library--cinema .gl-search-box {
+    flex-basis: 160px;
+  }
+
+  .gl-library--cinema .gl-stage-main {
+    left: 24px;
+    right: 28px;
+  }
+
+  .gl-library--cinema .gl-stage-copy {
+    max-width: calc(100% - 174px);
+  }
+}
+
+@media (max-width: 720px) {
+  .gl-library--cinema .gl-view-tabs button {
+    width: 31px;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .gl-library--cinema .gl-view-tabs button > span {
+    display: none;
+  }
+
+  .gl-library .gl-filter-summary > span:not(.gl-filter-count) {
+    display: none;
+  }
+
+  .gl-library .gl-filter-summary {
+    width: 36px;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .gl-library .gl-search-box {
+    flex-basis: 120px;
+    min-width: 90px;
+  }
+}
+
+@media (max-height: 700px) {
+  .gl-library--cinema .gl-stage-layout {
+    --gl-rail-height: clamp(150px, 27vh, 185px);
+  }
+
+  .gl-library--cinema .gl-stage-main {
+    bottom: 22px;
+  }
+
+  .gl-library--cinema .gl-stage-copy h1 {
+    font-size: clamp(28px, 4vw, 44px);
+  }
+
+  .gl-library--cinema .gl-stage-original {
+    font-size: 12px;
+  }
+
+  .gl-library--cinema .gl-stage-kicker {
+    font-size: 11px;
+    margin-bottom: 7px;
+  }
+
+  .gl-library--cinema .gl-stage-subline {
+    margin-top: 8px;
+  }
+
+  .gl-library--cinema .gl-stage-actions {
+    margin-bottom: 14px;
+  }
+
+  .gl-library--cinema .gl-launch-button {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gl-library--cinema .gl-stage-copy,
+  .gl-library--cinema .gl-rail-card .gl-artwork img {
+    animation: none;
+    transition: none;
+  }
+}

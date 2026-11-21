@@ -1,0 +1,14 @@
+{
+  "id": "garbro-mod",
+  "name": "GARbro-Mod",
+  "category": "解包工具",
+  "description": "Galgame 资源浏览与解包工具，支持多种游戏封包格式及图像、音频转换。",
+  "version": "1.5.44.3043",
+  "icon": "icon.png",
+  "executable": "GARbro.GUI.exe",
+  "args": [],
+  "workingDir": ".",
+  "localTemp": true,
+  "runAsAdmin": false,
+  "enabled": true
+}

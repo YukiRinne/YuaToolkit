@@ -1,0 +1,48 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Dependencies
+node_modules
+.pnpm-store
+dist
+dist-ssr
+*.local
+
+# Tauri
+src-tauri/target
+Release/
+
+# WebView2 运行时数据目录（可写位置回退时可能落在程序目录）
+webview-data
+
+# TypeScript build info
+*.tsbuildinfo
+
+# 工具本体与非必需资源（仅保留测试所需的 tool.json 清单）
+tools/README.md
+tools/*/*
+!tools/*/tool.json
+
+# 非必需的原始素材、历史文档与临时预览目录
+.preview/
+docs/
+图标/
+AGENTS.md
+CHANGELOG.md
+CODE_REVIEW.md

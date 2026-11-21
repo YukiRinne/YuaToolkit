@@ -1,0 +1,9 @@
+[
+  { "input": "Ear Cleaning", "expected": "耳部清洁" },
+  { "input": "Ear-Cleaning", "expected": "耳部清洁" },
+  { "input": "Long Distance Relationship", "expected": "异地恋" },
+  { "input": "Long-distance Relationship", "expected": "异地恋" },
+  { "input": "_ＳＣＨＯＯＬ-", "expected": "校园" },
+  { "input": "Astral Projection", "expected": "灵魂出窍" },
+  { "input": "Underwater Archaeology", "expected": "Underwater Archaeology" }
+]

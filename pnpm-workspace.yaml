@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: true
+  vue-demi: true
+
+# 与项目同盘的相对路径，保持现有安装可用并支持其他工作区位置。
+storeDir: "../.pnpm-store"

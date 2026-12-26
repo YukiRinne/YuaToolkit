@@ -78,7 +78,8 @@ function tauriStubPlugin() {
       build.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({
         loader: 'js',
         contents: `
-          export async function invoke() {
+          export async function invoke(command, args) {
+            if (globalThis.window?.__TAURI_INTERNALS__?.invoke) return window.__TAURI_INTERNALS__.invoke(command, args)
             throw new Error('unexpected Tauri invoke')
           }
           export function convertFileSrc(value) {
@@ -207,6 +208,22 @@ test('browser mock matches all bundled manifests and isolates mutable data', asy
     const workingDir = manifest.workingDir && manifest.workingDir !== '.' ? `${tool.dir}/${manifest.workingDir}` : tool.dir
     assert.equal(tool.working_dir, workingDir)
   }
+})
+
+test('desktop tool actions use the displayed revision and never accept a replacement path from the UI', async t => {
+  const api = await importBundle('tool-actions', {
+    entryPoints: [path.join(root, 'src/api/tools.ts')], plugins: [tauriStubPlugin()]
+  })
+  const previous = globalThis.window
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous })
+  const calls = []
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: (name, args) => calls.push([name, args]) } }
+  const ref = { id: 'sample', revision: 'abc' }
+  await api.launchTool({ ...ref, executable: 'other.exe', args: ['changed'] })
+  await api.revealTool({ ...ref, dir: 'other' })
+  await assert.rejects(api.launchTool({ id: 'sample' }), /重新扫描/)
+  await assert.rejects(api.revealTool({ ...ref, revision: '' }), /重新扫描/)
+  assert.deepEqual(calls, [['launch_tool', ref], ['reveal_tool', ref]])
 })
 
 test('image icon filenames fall back to text instead of exposing filenames', async () => {

@@ -16,6 +16,7 @@ export function isTauri(): boolean {
 const MOCK_TOOLS: Tool[] = [
   {
     id: 'assetstudio',
+    revision: 'preview-assetstudio',
     name: 'AssetStudio 汉化版',
     category: '解包工具',
     description: 'Unity 资源浏览与导出工具，支持纹理、模型、音频与动画；默认使用 .NET 8 版本。',
@@ -33,6 +34,7 @@ const MOCK_TOOLS: Tool[] = [
   },
   {
     id: 'garbro-mod',
+    revision: 'preview-garbro-mod',
     name: 'GARbro-Mod',
     category: '解包工具',
     description: 'Galgame 资源浏览与解包工具，支持多种游戏封包格式及图像、音频转换。',
@@ -50,6 +52,7 @@ const MOCK_TOOLS: Tool[] = [
   },
   {
     id: 'yua-extract',
+    revision: 'preview-yua-extract',
     name: 'YuaExtract',
     category: '解包工具',
     description: 'KiriKiri / XP3 资源提取工具，集成 Cxdec 解包、密钥提取与回封组件。',
@@ -80,18 +83,25 @@ export async function listTools(): Promise<Tool[]> {
   return invoke<Tool[]>('list_tools')
 }
 
-export async function launchTool(id: string): Promise<void> {
-  if (!isTauri()) {
-    throw new Error(`浏览器调试模式：无法启动 ${id}`)
-  }
-  return invoke<void>('launch_tool', { id })
+type ToolReference = Pick<Tool, 'id' | 'revision'>
+
+function actionTarget({ id, revision }: ToolReference): ToolReference {
+  if (!id || !revision) throw new Error('工具信息不完整，请重新扫描后再操作。')
+  return { id, revision }
 }
 
-export async function revealTool(id: string): Promise<void> {
+export async function launchTool(tool: ToolReference): Promise<void> {
+  if (!isTauri()) {
+    throw new Error(`浏览器调试模式：无法启动 ${tool.id}`)
+  }
+  return invoke<void>('launch_tool', actionTarget(tool))
+}
+
+export async function revealTool(tool: ToolReference): Promise<void> {
   if (!isTauri()) {
     throw new Error(`浏览器调试模式：无法打开目录`)
   }
-  return invoke<void>('reveal_tool', { id })
+  return invoke<void>('reveal_tool', actionTarget(tool))
 }
 
 export async function openToolsDir(): Promise<void> {

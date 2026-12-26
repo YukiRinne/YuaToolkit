@@ -4,6 +4,7 @@ import vue from '@vitejs/plugin-vue'
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [vue()],
+  publicDir: process.env.YUA_RELEASE_PUBLIC || 'public',
   clearScreen: false,
   server: {
     port: 1420,

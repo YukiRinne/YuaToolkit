@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "assets": [
+    {
+      "path": "brand/yuatoolkit.png",
+      "sha256": "7bbecf4172a4ca70c3eb801a1078aadafa592fdaeb08f5df0a59d71a3204de7c"
+    },
+    {
+      "path": "favicon.png",
+      "sha256": "7e9de82e923e0d22a7465bf5c9bb2c9247f4e8d57c7df5a71a221d9e2252906b"
+    }
+  ],
+  "notices": [
+    {
+      "path": "third-party-notices/gal-launcher.txt",
+      "source": "https://github.com/KamiNeko-pre/gal-launcher/tree/21dfa5497d622b4d2aa5416a8952319c1e1bd73f",
+      "author": "Gal Launcher contributors",
+      "license": "MIT",
+      "lfSha256": "184e858c821f150c410eb50c95f723e55c6d17997e187128866e095a07243fad"
+    },
+    {
+      "path": "third-party-notices/game-tags.NOTICE.md",
+      "source": "Reina Manager f7a4c64375d8218fa331616288abe689b06bfb19, src/locales/_VndbTag_zh_CN.json",
+      "author": "YuaToolkit, aotmd, rui li 2",
+      "license": "MIT (imported dictionary, see VNDBTranslatorLib.LICENSE.txt)",
+      "lfSha256": "390276c25d641d6062469a41a581b61aa65394ed6656d3f47754c5846575b735"
+    },
+    {
+      "path": "third-party-notices/VNDBTranslatorLib.LICENSE.txt",
+      "source": "VNDBTranslatorLib_.js 5.0.0",
+      "author": "aotmd, rui li 2",
+      "license": "MIT",
+      "lfSha256": "809fde184fc5c8c0e23963ef1d73e96d8cabe427913a2972f3c497f25d953975"
+    }
+  ]
+}

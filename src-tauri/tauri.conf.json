@@ -1,14 +1,14 @@
 {
   "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/dev/tooling/cli/schema.json",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "pnpm run dev",
+    "beforeBuildCommand": "pnpm run build",
     "devPath": "http://localhost:1420",
     "distDir": "../dist"
   },
   "package": {
     "productName": "YuaToolkit",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "tauri": {
     "allowlist": {
@@ -21,9 +21,14 @@
     },
     "bundle": {
       "active": true,
+      "useLocalToolsDir": true,
       "targets": "all",
       "identifier": "com.yuToolkit.app",
-      "resources": ["../tools/**/*", "../public/third-party-notices/**/*"],
+      "resources": [
+        "../public/third-party-notices/gal-launcher.txt",
+        "../public/third-party-notices/game-tags.NOTICE.md",
+        "../public/third-party-notices/VNDBTranslatorLib.LICENSE.txt"
+      ],
       "icon": [
         "icons/32x32.png",
         "icons/128x128.png",

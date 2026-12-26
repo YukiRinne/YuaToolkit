@@ -19,7 +19,7 @@
     <div class="card-status" aria-live="polite">
       <span v-if="tool.available" class="status-tag status-ok">
         <span class="status-dot" aria-hidden="true" />
-        已安装
+        {{ tool.source === 'user' ? '用户目录' : '内置工具' }}
       </span>
       <span v-else class="status-tag status-missing">
         <span class="status-dot" aria-hidden="true" />
@@ -46,7 +46,7 @@
     <div class="card-foot">
       <div class="card-meta">
         <span class="card-cat" :title="categoryLabel">{{ categoryLabel }}</span>
-        <span v-if="tool.version" class="card-ver">v{{ tool.version }}</span>
+        <span v-if="tool.version" class="card-ver" :title="tool.version">v{{ tool.version }}</span>
       </div>
 
       <div class="card-actions">
@@ -111,7 +111,7 @@ const emit = defineEmits<{
 const imageFailed = ref(false)
 
 watch(
-  () => [props.tool.icon_path, props.tool.icon, props.tool.name],
+  () => [props.tool.revision, props.tool.icon_path, props.tool.icon, props.tool.name],
   () => {
     imageFailed.value = false
   }
@@ -379,7 +379,11 @@ function handleMoreActions(event: MouseEvent) {
 }
 
 .card-ver {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 2px 6px;
   border-radius: 6px;
   background: var(--surface-soft);

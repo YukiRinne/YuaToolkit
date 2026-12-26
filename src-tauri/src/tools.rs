@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+mod registry;
+pub(crate) use registry::{resolve, scan, ToolRoot};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,8 @@ pub struct ToolManifest {
 #[derive(Debug, Clone, Serialize)]
 pub struct Tool {
     pub id: String,
+    /// Identifies this specific scan result, including the resolved executable.
+    pub revision: String,
     pub name: String,
     pub category: String,
     pub description: String,
@@ -148,7 +151,11 @@ fn parse_manifest(dir: &Path, source: &str) -> Option<Tool> {
     let (icon, icon_path) = match m.icon.as_deref() {
         Some(raw) if !raw.is_empty() => {
             let candidate = dir.join(raw);
-            if candidate.is_file() {
+            if candidate.is_file()
+                && candidate
+                    .canonicalize()
+                    .is_ok_and(|icon| dir.canonicalize().is_ok_and(|root| icon.starts_with(root)))
+            {
                 (
                     raw.to_string(),
                     Some(candidate.to_string_lossy().to_string()),
@@ -162,6 +169,7 @@ fn parse_manifest(dir: &Path, source: &str) -> Option<Tool> {
 
     Some(Tool {
         id,
+        revision: String::new(),
         name,
         category: fallback_if_blank(m.category.clone(), "其他"),
         description: m.description.clone().unwrap_or_default(),
@@ -178,65 +186,6 @@ fn parse_manifest(dir: &Path, source: &str) -> Option<Tool> {
         missing,
         local_temp: m.local_temp,
     })
-}
-
-/// 扫描所有工具根目录。同名 id 以先出现的根目录为准（用户目录优先）。
-pub fn scan(roots: &[PathBuf]) -> Vec<Tool> {
-    let mut out: Vec<Tool> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for (idx, root) in roots.iter().enumerate() {
-        let source = if idx == 0 { "user" } else { "builtin" };
-        let entries = match std::fs::read_dir(root) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let mut dirs = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
-        dirs.sort();
-
-        for dir in dirs {
-            if let Some(tool) = parse_manifest(&dir, source) {
-                if seen.insert(tool.id.clone()) {
-                    out.push(tool);
-                }
-            }
-        }
-    }
-
-    out.sort_by(|a, b| {
-        a.category
-            .cmp(&b.category)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    out
-}
-
-pub fn find(roots: &[PathBuf], id: &str) -> Option<Tool> {
-    for (index, root) in roots.iter().enumerate() {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        let mut directories = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
-        directories.sort();
-        for directory in directories {
-            if let Some(tool) =
-                parse_manifest(&directory, if index == 0 { "user" } else { "builtin" })
-            {
-                if tool.id == id {
-                    return Some(tool);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn validate_launch(tool: &Tool) -> Result<(PathBuf, PathBuf), String> {
@@ -616,6 +565,21 @@ mod tests {
         }
     }
 
+    fn scan(roots: &[PathBuf]) -> Vec<Tool> {
+        super::scan(&test_roots(roots))
+    }
+
+    fn test_roots(roots: &[PathBuf]) -> Vec<ToolRoot> {
+        roots
+            .iter()
+            .enumerate()
+            .map(|(i, path)| ToolRoot {
+                path: path.clone(),
+                source: if i == 0 { "user" } else { "builtin" },
+            })
+            .collect()
+    }
+
     fn make_tool(root: &Path, folder: &str, manifest: &str, files: &[&str]) -> PathBuf {
         let tool_dir = root.join(folder);
         fs::create_dir_all(&tool_dir).unwrap();
@@ -734,8 +698,9 @@ mod tests {
             &["app"],
         );
 
-        let selected = find(std::slice::from_ref(&tools), "duplicate").unwrap();
-        let scanned = scan(&[tools]);
+        let roots = test_roots(&[tools]);
+        let scanned = super::scan(&roots);
+        let selected = resolve(&roots, "duplicate", &scanned[0].revision).unwrap();
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].name, "First");
         assert!(scanned[0].dir.ends_with("a-first"));
@@ -762,13 +727,86 @@ mod tests {
             &["app"],
         );
 
-        let selected = find(&[user_tools.clone(), builtin_tools.clone()], "shared").unwrap();
-        let scanned = scan(&[user_tools, builtin_tools]);
+        let roots = test_roots(&[user_tools, builtin_tools]);
+        let scanned = super::scan(&roots);
+        let selected = resolve(&roots, "shared", &scanned[0].revision).unwrap();
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].name, "User");
         assert_eq!(scanned[0].source, "user");
         assert_eq!(selected.dir, scanned[0].dir);
         assert_eq!(selected.source, scanned[0].source);
+    }
+
+    #[test]
+    fn an_existing_card_never_switches_to_a_new_user_override_or_back() {
+        let temp = TempDir::new();
+        let user = temp.path().join("user");
+        let builtin = temp.path().join("builtin");
+        let manifest = r#"{"id":"same","version":"1.0","executable":"app"}"#;
+        make_tool(&builtin, "sample", manifest, &["app"]);
+        let roots = test_roots(&[user.clone(), builtin]);
+        let old = super::scan(&roots).remove(0);
+        assert_eq!(old.source, "builtin");
+        let added = make_tool(&user, "sample", manifest, &["app"]);
+        assert!(resolve(&roots, &old.id, &old.revision)
+            .unwrap_err()
+            .contains("重新扫描"));
+        let new = super::scan(&roots).remove(0);
+        assert_eq!(new.source, "user");
+        assert_ne!(old.revision, new.revision);
+        assert_eq!(
+            resolve(&roots, &new.id, &new.revision).unwrap().dir,
+            added.to_string_lossy()
+        );
+        fs::remove_file(added.join("tool.json")).unwrap();
+        assert!(resolve(&roots, &new.id, &new.revision).is_err());
+    }
+
+    #[test]
+    fn card_revision_covers_content_options_version_and_missing_files() {
+        let temp = TempDir::new();
+        let roots = vec![ToolRoot {
+            path: temp.path().to_owned(),
+            source: "builtin",
+        }];
+        let manifest = r#"{"id":"sample","executable":"app","version":"1"}"#;
+        let dir = make_tool(temp.path(), "sample", manifest, &["app"]);
+        let sample = super::scan(&roots).remove(0);
+        assert_eq!(sample.source, "builtin");
+        assert_eq!(sample.revision.len(), 64);
+        assert!(resolve(&roots, &sample.id, "").is_err());
+        for extra in [
+            r#""version":"2""#,
+            r#""args":["changed"]"#,
+            r#""localTemp":true"#,
+            r#""runAsAdmin":true"#,
+        ] {
+            fs::write(
+                dir.join("tool.json"),
+                manifest.replace(r#""version":"1""#, extra),
+            )
+            .unwrap();
+            assert!(resolve(&roots, &sample.id, &sample.revision).is_err());
+        }
+        fs::write(dir.join("tool.json"), manifest).unwrap();
+        assert!(resolve(&roots, &sample.id, &sample.revision).is_ok());
+        fs::write(dir.join("app"), b"swap").unwrap();
+        assert!(resolve(&roots, &sample.id, &sample.revision).is_err());
+        fs::remove_file(dir.join("app")).unwrap();
+        assert!(resolve(&roots, &sample.id, &sample.revision).is_err());
+    }
+
+    #[test]
+    fn only_icons_within_the_registered_tool_directory_are_authorized() {
+        let temp = TempDir::new();
+        fs::write(temp.path().join("other.png"), b"not a tool icon").unwrap();
+        make_tool(
+            temp.path(),
+            "sample",
+            r#"{"executable":"app","icon":"../other.png"}"#,
+            &["app"],
+        );
+        assert!(scan(&[temp.path().to_owned()])[0].icon_path.is_none());
     }
 
     #[test]

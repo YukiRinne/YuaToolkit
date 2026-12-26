@@ -1,18 +1,25 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
-    [switch]$Installer
+    [switch]$Installer,
+    [switch]$Full,
+    [string]$ToolManifest
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $originalLocation = Get-Location
 $stagingDir = $null
+$previousPublic = $env:YUA_RELEASE_PUBLIC
+$previousTarget = $env:CARGO_TARGET_DIR
 $previousHttpProxy = $env:HTTP_PROXY
 $previousHttpsProxy = $env:HTTPS_PROXY
 
 function Get-ReleaseSha256([string]$Path) {
-    $stream = [System.IO.File]::OpenRead($Path)
+    Get-StreamSha256 ([System.IO.File]::OpenRead($Path))
+}
+
+function Get-StreamSha256([System.IO.Stream]$Stream) {
     $hasher = [System.Security.Cryptography.SHA256]::Create()
     try {
         return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
@@ -23,6 +30,9 @@ function Get-ReleaseSha256([string]$Path) {
 }
 
 try {
+    if ($ToolManifest -and -not $Full) { throw '-ToolManifest requires -Full.' }
+    if ($SkipBuild -and $Installer) { throw 'Installers require a fresh build with the selected resources.' }
+    if ($ToolManifest) { $ToolManifest = (Resolve-Path -LiteralPath $ToolManifest).Path }
     Set-Location -LiteralPath $projectRoot
     if ($Installer -and -not $env:HTTPS_PROXY -and -not $env:HTTP_PROXY) {
         $internetSettings = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
@@ -63,34 +73,21 @@ try {
         default { throw "This release script requires a Windows Rust host, found $target" }
     }
 
+    # WiX templates interpolate the executable and icon paths into XML verbatim.
+    if ($Installer -and "$projectRoot$previousTarget".Contains('&')) {
+        $projectKey = Get-StreamSha256 ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($projectRoot)))
+        $env:CARGO_TARGET_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ('YuaToolkit-build-' + $projectKey.Substring(0, 12))
+    }
     $metadataText = (& cargo metadata --format-version 1 --no-deps --locked --manifest-path src-tauri/Cargo.toml) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve Cargo build output.' }
     $metadata = $metadataText | ConvertFrom-Json
     $binaryDir = Join-Path $metadata.target_directory 'release'
     $exePath = Join-Path $binaryDir ($config.package.productName + '.exe')
 
-    if (-not $SkipBuild) {
-        if ($Installer) {
-            & npm.cmd run tauri -- build --ci -- --locked
-        } else {
-            & npm.cmd run tauri -- build --ci --bundles none -- --locked
-        }
-        if ($LASTEXITCODE -ne 0) { throw 'Tauri Release build failed.' }
-    }
-    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-        $exePath = Join-Path $binaryDir "$cargoName.exe"
-    }
-    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-        throw "Release executable is missing: $exePath"
-    }
-    $exeVersion = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion
-    if ($exeVersion -and $exeVersion -ne $version) {
-        throw "Release executable version $exeVersion differs from $version"
-    }
-
     $builtAt = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8))
     $releaseRoot = Join-Path $projectRoot 'Release'
     $releaseName = "v$version"
+    if ($Full) { $releaseName += '-full' }
     $destination = Join-Path $releaseRoot $releaseName
     if (Test-Path -LiteralPath $destination) {
         $releaseName += '-' + $builtAt.ToString('yyyyMMdd-HHmmss')
@@ -104,30 +101,49 @@ try {
     New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
     $portableName = "YuaToolkit-$version-windows-$architecture"
+    if ($Full) { $portableName += '-full' }
     $portableDir = Join-Path $stagingDir $portableName
     New-Item -ItemType Directory -Path $portableDir | Out-Null
+    $override = Join-Path $stagingDir 'tauri.release.json'
+    $env:YUA_RELEASE_PUBLIC = Join-Path $stagingDir 'web-public'
+    $arguments = @('scripts/distribution.mjs', $portableDir, $env:YUA_RELEASE_PUBLIC, $override, $version, $architecture)
+    if ($Full) {
+        if (-not $ToolManifest) { $ToolManifest = Join-Path $projectRoot 'packaging/tools.json' }
+        $arguments += $ToolManifest
+    }
+    & node.exe @arguments
+    if ($LASTEXITCODE -ne 0) { throw 'Distribution validation failed.' }
+    $inventory = Get-Content -LiteralPath (Join-Path $portableDir 'distribution.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+    $manifestCount = @($inventory.tools).Count
+    $expected = @{}
+    foreach ($item in $inventory.files) { $expected[$item.path] = $item.sha256 }
+    foreach ($name in @('README.txt', 'distribution.json')) {
+        $expected[$name] = Get-ReleaseSha256 (Join-Path $portableDir $name)
+    }
+    $started = [DateTime]::UtcNow.AddSeconds(-2)
+    if (-not $SkipBuild) {
+        if ($Installer) {
+            & pnpm.cmd exec tauri build --ci --config $override -- --locked
+        } else {
+            & pnpm.cmd exec tauri build --ci --config $override --bundles none -- --locked
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'Tauri Release build failed.' }
+    }
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        $exePath = Join-Path $binaryDir "$cargoName.exe"
+    }
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        throw "Release executable is missing: $exePath"
+    }
+    $exeVersion = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion
+    if ($exeVersion -ne $version) {
+        throw "Release executable version $exeVersion differs from $version"
+    }
+
     $portableExe = Join-Path $portableDir 'YuaToolkit.exe'
     Copy-Item -LiteralPath $exePath -Destination $portableExe
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'tools') -Destination (Join-Path $portableDir 'tools') -Recurse
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'public/third-party-notices') -Destination (Join-Path $portableDir 'third-party-notices') -Recurse
-    $portableReadme = @"
-YuaToolkit $version - Windows $architecture
-
-Run YuaToolkit.exe from this folder. Keep the tools folder beside it.
-Game library: import EXE files or folders, match Bangumi/VNDB metadata, collect covers,
-translate supported tags offline, and track play sessions in the calendar.
-Use the game library's More menu to export or restore a .yuagames backup.
-Game data is stored separately in the application data directory, with a writable fallback.
-Bundled tools: YuaExtract, GARbro-Mod, AssetStudio (Chinese localization, .NET 8 default).
-The remaining six manifests are examples; their executables must be supplied separately.
-AssetStudio requires .NET 8 Desktop Runtime. GARbro-Mod requires .NET Framework 4.7.2 or newer.
-Add or update tool folders and use the rescan button to refresh the list.
-The Microsoft WebView2 Runtime is required to run the desktop application.
-Third-party data and source notices are included in third-party-notices.
-"@
-    Set-Content -LiteralPath (Join-Path $portableDir 'README.txt') -Value $portableReadme -Encoding UTF8
-
-    $sourceHash = Get-ReleaseSha256 $exePath
+    $expected['YuaToolkit.exe'] = Get-ReleaseSha256 $exePath
+    $sourceHash = $expected['YuaToolkit.exe']
     if ((Get-ReleaseSha256 $portableExe) -ne $sourceHash) {
         throw 'The copied executable does not match the Release build.'
     }
@@ -137,7 +153,7 @@ Third-party data and source notices are included in third-party-notices.
     $zipPath = Join-Path $stagingDir "$portableName.zip"
     $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in Get-ChildItem -LiteralPath $portableDir -Recurse -File) {
+        foreach ($file in Get-ChildItem -LiteralPath $portableDir -Recurse -File -Force | Sort-Object FullName) {
             $relativePath = $file.FullName.Substring($portableDir.Length).TrimStart([char[]]'\/').Replace('\', '/')
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $archive, $file.FullName, "$portableName/$relativePath", [System.IO.Compression.CompressionLevel]::Optimal
@@ -148,15 +164,13 @@ Third-party data and source notices are included in third-party-notices.
     }
     $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
-        if (-not $archive.GetEntry("$portableName/YuaToolkit.exe")) {
-            throw 'The portable ZIP is missing its executable.'
+        if ($archive.Entries.Count -ne $expected.Count) { throw 'Unexpected ZIP file count.' }
+        foreach ($name in $expected.Keys) {
+            $entry = $archive.GetEntry("$portableName/$name")
+            if (-not $entry -or (Get-StreamSha256 ($entry.Open())) -ne $expected[$name]) {
+                throw "Missing or changed portable ZIP entry: $name"
+            }
         }
-        if (-not $archive.GetEntry("$portableName/third-party-notices/VNDBTranslatorLib.LICENSE.txt")) {
-            throw 'The portable ZIP is missing the tag dictionary license.'
-        }
-        $manifestCount = @(Get-ChildItem -LiteralPath (Join-Path $portableDir 'tools') -Filter tool.json -Recurse -File).Count
-        $zipManifestCount = @($archive.Entries | Where-Object { $_.FullName -match '/tools/[^/]+/tool\.json$' }).Count
-        if ($manifestCount -ne $zipManifestCount) { throw 'The portable ZIP has incomplete tool manifests.' }
     } finally {
         $archive.Dispose()
     }
@@ -165,15 +179,21 @@ Third-party data and source notices are included in third-party-notices.
     $bundleDir = Join-Path $binaryDir 'bundle'
     if ($Installer -and (Test-Path -LiteralPath $bundleDir)) {
         $installers = @(Get-ChildItem -LiteralPath $bundleDir -Recurse -File |
-            Where-Object { $_.Extension -in '.msi', '.exe' -and $_.Name.Contains($version) })
-        foreach ($installer in $installers) {
-            Copy-Item -LiteralPath $installer.FullName -Destination $stagingDir
+            Where-Object { $_.Extension -in '.msi', '.exe' -and $_.Name.Contains($version) -and $_.LastWriteTimeUtc -ge $started })
+        foreach ($bundleFile in $installers) {
+            Copy-Item -LiteralPath $bundleFile.FullName -Destination $stagingDir
         }
     }
     if ($Installer -and $installers.Count -eq 0) {
         throw 'An installer was requested, but no matching installer was generated.'
     }
 
+    Remove-Item -LiteralPath $override
+    $publicPath = (Resolve-Path -LiteralPath $env:YUA_RELEASE_PUBLIC).Path
+    if ((Split-Path -Parent $publicPath) -ne $stagingDir -or (Split-Path -Leaf $publicPath) -ne 'web-public') {
+        throw 'Unexpected public staging path.'
+    }
+    Remove-Item -LiteralPath $publicPath -Recurse -Force
     $artifacts = @(Get-ChildItem -LiteralPath $stagingDir -File | ForEach-Object {
         [ordered]@{
             file = $_.Name
@@ -189,7 +209,9 @@ Third-party data and source notices are included in third-party-notices.
         includesInstaller = [bool]$Installer
         portableFolder = $portableName
         executableSha256 = $sourceHash.ToLowerInvariant()
+        edition = $inventory.edition
         toolManifests = $manifestCount
+        inventory = $inventory
         artifacts = $artifacts
     }
     $releaseInfo | ConvertTo-Json -Depth 6 |
@@ -197,11 +219,17 @@ Third-party data and source notices are included in third-party-notices.
     $artifacts | ForEach-Object { "$($_.sha256)  $($_.file)" } |
         Set-Content -LiteralPath (Join-Path $stagingDir 'SHA256SUMS.txt') -Encoding ASCII
 
+    if ((Split-Path -Parent (Resolve-Path -LiteralPath $stagingDir).Path) -ne $releaseRoot -or
+        (Split-Path -Parent ([System.IO.Path]::GetFullPath($destination))) -ne $releaseRoot) {
+        throw 'Unexpected release location.'
+    }
     Move-Item -LiteralPath $stagingDir -Destination $destination
     $stagingDir = $null
     Write-Output "Release archived: $destination"
     Get-ChildItem -LiteralPath $destination | Select-Object Name, Length
 } finally {
+    $env:YUA_RELEASE_PUBLIC = $previousPublic
+    $env:CARGO_TARGET_DIR = $previousTarget
     $env:HTTP_PROXY = $previousHttpProxy
     $env:HTTPS_PROXY = $previousHttpsProxy
     Set-Location -LiteralPath $originalLocation.Path

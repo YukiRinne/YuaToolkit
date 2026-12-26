@@ -20,11 +20,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ToolRoot {
-    path: PathBuf,
-    source: &'static str,
-}
+use tools::ToolRoot;
 
 /// 收集工具根目录，按优先级排序：
 /// 1. 用户目录（%APPDATA%/com.yuToolkit.app/tools）—— 用户自己丢的工具，可覆盖同名内置工具
@@ -81,30 +77,6 @@ fn push_tool_root(roots: &mut Vec<ToolRoot>, path: Option<PathBuf>, source: &'st
     roots.push(ToolRoot { path, source });
 }
 
-fn path_roots(roots: &[ToolRoot]) -> Vec<PathBuf> {
-    roots.iter().map(|root| root.path.clone()).collect()
-}
-
-fn scan_tools(roots: &[ToolRoot]) -> Vec<tools::Tool> {
-    let mut found = tools::scan(&path_roots(roots));
-    for tool in &mut found {
-        let tool_dir = Path::new(&tool.dir);
-        if let Some(root) = roots.iter().find(|root| tool_dir.starts_with(&root.path)) {
-            tool.source = root.source.to_string();
-        }
-    }
-    found
-}
-
-fn find_tool(roots: &[ToolRoot], id: &str) -> Option<tools::Tool> {
-    let mut tool = tools::find(&path_roots(roots), id)?;
-    let tool_dir = Path::new(&tool.dir);
-    if let Some(root) = roots.iter().find(|root| tool_dir.starts_with(&root.path)) {
-        tool.source = root.source.to_string();
-    }
-    Some(tool)
-}
-
 fn allow_icon_paths<'a, F, E>(paths: impl IntoIterator<Item = &'a str>, mut allow_file: F)
 where
     F: FnMut(&Path) -> Result<(), E>,
@@ -125,7 +97,7 @@ where
 #[tauri::command]
 async fn list_tools(app: AppHandle) -> Result<Vec<tools::Tool>, String> {
     let roots = tool_roots(&app);
-    let found = tauri::async_runtime::spawn_blocking(move || scan_tools(&roots))
+    let found = tauri::async_runtime::spawn_blocking(move || tools::scan(&roots))
         .await
         .map_err(|error| format!("扫描工具任务失败: {}", error))?;
 
@@ -138,10 +110,10 @@ async fn list_tools(app: AppHandle) -> Result<Vec<tools::Tool>, String> {
 }
 
 #[tauri::command]
-async fn launch_tool(app: AppHandle, id: String) -> Result<(), String> {
+async fn launch_tool(app: AppHandle, id: String, revision: String) -> Result<(), String> {
     let roots = tool_roots(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        let tool = find_tool(&roots, &id).ok_or_else(|| format!("找不到工具: {}", id))?;
+        let tool = tools::resolve(&roots, &id, &revision)?;
         tools::launch(&tool)
     })
     .await
@@ -150,10 +122,10 @@ async fn launch_tool(app: AppHandle, id: String) -> Result<(), String> {
 
 /// 打开工具所在文件夹（右键菜单用）
 #[tauri::command]
-async fn reveal_tool(app: AppHandle, id: String) -> Result<(), String> {
+async fn reveal_tool(app: AppHandle, id: String, revision: String) -> Result<(), String> {
     let roots = tool_roots(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        let tool = find_tool(&roots, &id).ok_or_else(|| format!("找不到工具: {}", id))?;
+        let tool = tools::resolve(&roots, &id, &revision)?;
         tools::reveal(std::path::Path::new(&tool.dir))
     })
     .await

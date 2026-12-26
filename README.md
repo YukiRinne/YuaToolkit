@@ -1,6 +1,6 @@
 # YuaToolkit
 
-基于 **Tauri + Vue 3 + TypeScript** 的桌面端 **Galgame 工具箱与本地游戏仓库**，将外部解包工具启动与本地游戏管理整合到同一桌面工作台中。
+基于 **Tauri + Vue 3 + TypeScript** 的桌面端 **Galgame 工具箱与本地游戏仓库**，将本地工具启动与游戏管理整合到同一桌面工作台中。
 
 ## 核心功能
 
@@ -17,13 +17,17 @@ my-tool/
 └── Tool.exe
 ```
 
-1. 将工具文件夹放入内置 `tools/` 目录，或点击侧栏「打开工具目录」（`%APPDATA%\com.yuToolkit.app\tools\`）后放入。
-2. 在工作台点击「重新扫描」即可生效；用户目录中同名 `id` 的配置可覆盖内置配置。
+1. 点击工作台的「打开工具目录」，将工具文件夹放入 `%APPDATA%\com.yuToolkit.app\tools\`。也支持程序旁的 `tools/`。
+2. 点击「重新扫描」。用户目录优先，同一目录下的重复 ID 按文件夹名排序，优先使用排在前面的清单。工作台只显示就绪工具，卡片显示来源和清单中的版本。
+3. 当来源、版本、启动参数、工作目录或程序内容发生变化时，旧卡片会提示重新扫描。扫描完成后核对新卡片再启动。
+
+请只添加自己信任的程序。图标文件应放在对应的工具文件夹中。
 
 最小 `tool.json` 示例：
 
 ```json
 {
+  "id": "my-tool",
   "name": "示例工具",
   "category": "解包工具",
   "description": "工具功能简短说明",
@@ -36,7 +40,7 @@ my-tool/
 
 ### 环境要求
 
-- **Node.js** ≥ 18
+- **Node.js** ≥ 22.13，验证版本见 `.node-version`。使用 `package.json` 指定的 pnpm 11.21.0。
 - **Rust** ≥ 1.89（游戏库使用标准库文件锁协调多个桌面实例）
 - Windows 平台另需 **Microsoft C++ Build Tools**（含 VCTools 工作负载）与 **WebView2 Runtime**
 
@@ -44,20 +48,32 @@ my-tool/
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm install` | 安装前端依赖 |
-| `npm run dev` | 仅启动前端开发服务器（浏览器模式，便于界面调试） |
-| `npm run tauri dev` | 启动完整桌面应用（首次启动需编译 Rust 依赖） |
-| `npm run typecheck` | 执行 Vue / TypeScript 与 Vite 配置类型检查 |
-| `npm test` | 运行前端单元测试 |
-| `npm run build` | 执行类型检查并构建前端生产资源 |
-| `npm run release` | 构建 Windows 正式版并按版本归档至 `Release/v<版本号>/` |
+| `pnpm install --frozen-lockfile` | 按锁文件安装前端依赖 |
+| `pnpm run dev` | 仅启动前端开发服务器（浏览器模式，便于界面调试） |
+| `pnpm exec tauri dev` | 启动完整桌面应用（首次启动需编译 Rust 依赖） |
+| `pnpm run typecheck` | 执行 Vue / TypeScript 与 Vite 配置类型检查 |
+| `pnpm test` | 运行前端单元测试 |
+| `pnpm run build` | 执行类型检查并构建前端生产资源 |
+| `pnpm run release` | 构建 Windows 基础便携包并归档至 `Release/v<版本号>/` |
+| `pnpm run release -Installer` | 同时生成 Windows 安装包 |
+| `pnpm run release -Full -ToolManifest 路径` | 根据经过核实的工具清单构建完整包，可加 `-Installer` |
 
-> 上述 `npm` 命令亦可替换为 `pnpm`。Rust 后端可通过以下方式执行验证：
+Rust 后端验证命令如下。
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 ```
+
+## 数据和升级
+
+游戏库位于应用数据目录。首个实例持有写入锁，另一个实例可在其关闭后通过「重新读取」接管。资料搜索和应用可以转到后台，旧请求无法覆盖后来修改的资料。活动会话约每 10 秒写入独立心跳，异常退出后按最后保存的时间恢复。游戏库 JSON 和 `.yuagames` 备份继续使用 v1。
+
+## 打包范围
+
+基础包包含工作台、游戏仓库和三份第三方声明。仓库中 `tools/` 的三个清单用于开发示例，外部工具需要自行添加。脚本只选用 [基础清单](packaging/base.json) 中的资源，便携包和安装包共用经过校验的资源。检查 `distribution.json` 可查看实际随包文件来源、许可和哈希，归档中的 `release-info.json` 和 `SHA256SUMS.txt` 记录成品信息。
+
+完整包的 [默认清单](packaging/tools.json) 列出尚缺再分发材料的工具。可用单独的 JSON 文件指定经过核实的工具，根对象包含 `schemaVersion: 1` 和非空 `tools` 数组。每项的 `id`、`version` 需与 `tools/<id>/tool.json` 一致，提供 `source`、`author`、`license`、`licenseFile` 及 `files`。每个文件列明相对工具目录的 `path` 与原始字节的十六进制小写 `sha256`，其他作者或许可的文件可单独覆盖来源信息。逐一列出工具清单、程序、工作目录中的运行依赖、图标和许可原文。清单应在核实分发授权和运行依赖后填写。文件内容不符或仍有 `excluded` 条目会停止构建。
 
 ## 目录结构
 
@@ -70,4 +86,4 @@ YuaToolkit/
 └── tests/      # 前端行为与逻辑单元测试
 ```
 
-**许可证与第三方声明**：项目依赖与内附工具的开源许可及声明文件位于 `public/third-party-notices/`。
+界面改编与标签词典的许可及来源见 `public/third-party-notices/`。

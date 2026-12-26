@@ -252,7 +252,7 @@ const launchingIds = reactive(new Set<string>())
 const activeCategory = ref('')
 const searchInput = ref<InputInst | null>(null)
 const contentArea = ref<HTMLElement | null>(null)
-const ctx = reactive({ show: false, x: 0, y: 0, toolId: '' })
+const ctx = reactive({ show: false, x: 0, y: 0, toolId: '', revision: '' })
 const addedTools = computed(() => store.tools.filter(t => t.available))
 const addedCategories = computed(() => {
   const order: string[] = []
@@ -264,7 +264,7 @@ const addedCategories = computed(() => {
   return order.map(name => ({ name, count: count.get(name) ?? 0 }))
 })
 const filteredAddedTools = computed(() => store.filtered.filter(t => t.available))
-const ctxTool = computed(() => addedTools.value.find(tool => tool.id === ctx.toolId) ?? null)
+const ctxTool = computed(() => addedTools.value.find(tool => tool.id === ctx.toolId && tool.revision === ctx.revision) ?? null)
 const workspaceNav: { key: NavKey; label: string; icon: string }[] = [
   { key: 'home', label: '工具箱首页', icon: 'home' },
   { key: 'unpack', label: '解包工具库', icon: 'box' },
@@ -352,7 +352,7 @@ onUnmounted(() => {
 
 function reconcileSelection() {
   if (selectedId.value && !addedTools.value.some(tool => tool.id === selectedId.value)) selectedId.value = ''
-  if (ctx.toolId && !addedTools.value.some(tool => tool.id === ctx.toolId)) { ctx.show = false; ctx.toolId = '' }
+  if (ctx.toolId && !ctxTool.value) { ctx.show = false; ctx.toolId = ''; ctx.revision = '' }
 }
 async function handleRefresh() {
   ctx.show = false
@@ -370,13 +370,14 @@ async function handleLaunch(tool: Tool) {
   if (!tool.available) { message.warning(tool.missing[0] ?? '工具未安装'); return }
   if (launchingIds.has(tool.id)) return
   launchingIds.add(tool.id)
-  try { await launchTool(tool.id); message.success(`已启动 ${tool.name}`) }
+  try { await launchTool(tool); message.success(`已启动 ${tool.name}`) }
   catch (e) { message.error(e instanceof Error ? e.message : String(e)) }
   finally { launchingIds.delete(tool.id) }
 }
 function handleContext(tool: Tool, event: MouseEvent) {
   selectedId.value = tool.id
   ctx.toolId = tool.id
+  ctx.revision = tool.revision
   ctx.x = event.clientX
   ctx.y = event.clientY
   ctx.show = true
@@ -387,7 +388,7 @@ async function handleCtxSelect(key: string | number) {
   if (!tool) { message.warning('工具已不在当前列表中，请重新扫描'); return }
   if (key === 'launch') await handleLaunch(tool)
   else if (key === 'reveal') {
-    try { await revealTool(tool.id) } catch (e) { message.error(e instanceof Error ? e.message : String(e)) }
+    try { await revealTool(tool) } catch (e) { message.error(e instanceof Error ? e.message : String(e)) }
   } else if (key === 'copy') {
     try { await navigator.clipboard.writeText(tool.dir); message.success('路径已复制') }
     catch { message.error('复制失败') }

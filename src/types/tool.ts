@@ -1,5 +1,6 @@
 export interface Tool {
   id: string
+  revision: string
   name: string
   category: string
   description: string

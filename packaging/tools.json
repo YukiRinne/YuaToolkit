@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "tools": [],
+  "excluded": [
+    {
+      "id": "assetstudio",
+      "reason": "No reviewed redistribution manifest for the executable, icon and dependencies."
+    },
+    {
+      "id": "garbro-mod",
+      "reason": "No reviewed redistribution manifest for the executable, icon and dependencies."
+    },
+    {
+      "id": "yua-extract",
+      "reason": "No reviewed redistribution manifest for the executable, icon and dependencies."
+    }
+  ]
+}

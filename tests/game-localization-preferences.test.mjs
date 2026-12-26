@@ -99,6 +99,8 @@ function gameApiStubPlugin() {
         contents: `
           const emptyLibrary = {
             version: 1,
+            revision: 0,
+            gameRevisions: {},
             games: [],
             sessions: [],
             activeGameIds: [],
@@ -305,6 +307,8 @@ test('game search accepts Chinese labels and original tag names regardless of di
   const timestamp = Date.UTC(2026, 0, 1)
   games.ingest({
     version: 1,
+    revision: 1,
+    gameRevisions: { 'game-1': 1 },
     games: [{
       id: 'game-1',
       title: 'Test game',

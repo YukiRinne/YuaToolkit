@@ -37,7 +37,7 @@ my-tool/
 ### 环境要求
 
 - **Node.js** ≥ 18
-- **Rust**（用于编译 Tauri 后端）
+- **Rust** ≥ 1.89（游戏库使用标准库文件锁协调多个桌面实例）
 - Windows 平台另需 **Microsoft C++ Build Tools**（含 VCTools 工作负载）与 **WebView2 Runtime**
 
 ### 常用命令

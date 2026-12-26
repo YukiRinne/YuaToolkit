@@ -49,6 +49,10 @@ export interface PlaySession {
 
 export interface LibrarySnapshot {
   version: 1
+  /** Monotonic library view revision, independent of the persisted JSON format. */
+  revision: number
+  /** Metadata edits invalidate only the affected game's pending matches. */
+  gameRevisions: Record<string, number>
   games: Game[]
   sessions: PlaySession[]
   activeGameIds: string[]
@@ -80,6 +84,7 @@ export interface MetadataSearchResult {
 
 export interface ImportMetadataJob {
   gameId: string
+  expectedRevision: number
   query: string
   candidates: MetadataCandidate[]
   warnings: string[]

@@ -1,6 +1,6 @@
 <template>
   <GameDialog
-    :open="open"
+    :open="open && !background"
     title="匹配游戏资料"
     :description="importMode ? `“${game?.title ?? ''}”已导入。请选择对应的作品，随后更新名称、封面和中文资料。` : '核对标题、开发商与发行日期，选择对应的作品。'"
     eyebrow="METADATA MATCH"
@@ -93,6 +93,7 @@
       <div class="gl-dialog-footer-split">
         <p class="gl-footer-note">{{ selected ? `已选择：${selected.title}` : '尚未选择候选资料' }}</p>
         <div>
+          <button type="button" class="gl-text-button gl-background-metadata" @click="emit('minimize')">转到后台</button>
           <button type="button" class="gl-secondary-button" :disabled="applying" @click="emit('close')">{{ importMode ? '跳过此游戏' : '取消' }}</button>
           <button type="button" class="gl-primary-button" :disabled="!selected || applying || searching || readOnly" :aria-busy="applying" @click="apply">
             <span v-if="applying" class="gl-spinner gl-spinner--small"></span>{{ applying ? '更新封面与中文资料中' : '应用所选资料' }}
@@ -104,8 +105,9 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { reactive, toRefs, watch } from 'vue'
 import { searchGameMetadata } from '../../api/games'
+import type { MetadataDialogState } from '../../stores/games'
 import { usePreferencesStore } from '../../stores/preferences'
 import type { Game, MetadataCandidate } from '../../types/game'
 import { getTagDisplayName, getTagOriginalName } from '../../utils/game-library'
@@ -114,7 +116,10 @@ import GameDialog from './GameDialog.vue'
 
 const props = defineProps<{
   open: boolean
+  background: boolean
+  session: MetadataDialogState
   game: Game | null
+  gameRevision: number
   applying: boolean
   readOnly: boolean
   applyError: string
@@ -127,71 +132,82 @@ const props = defineProps<{
 const preferences = usePreferencesStore()
 
 const emit = defineEmits<{
-  (event: 'close'): void
-  (event: 'apply', candidate: MetadataCandidate): void
-  (event: 'search'): void
+  (event: 'close' | 'minimize'): void
+  (event: 'apply', candidate: MetadataCandidate, expectedRevision: number): void
+  (event: 'search', id: string): void
 }>()
 
-const query = ref('')
-const source = ref<'all' | 'bangumi' | 'vndb'>('all')
-const candidates = ref<MetadataCandidate[]>([])
-const selected = ref<MetadataCandidate | null>(null)
-const searching = ref(false)
-const searched = ref(false)
-const error = ref('')
-const warnings = ref<string[]>([])
+const session = props.session
+const { query, source, candidates, selected, searching, searched, error, warnings } = toRefs(session)
 const brokenImages = reactive(new Set<string>())
-let searchGeneration = 0
 
-watch([() => props.open, () => props.game?.id], () => {
-  searchGeneration += 1
-  searching.value = false
-  if (!props.open) return
-  query.value = props.initialQuery || props.game?.originalTitle || props.game?.title || ''
-  source.value = 'all'
-  candidates.value = props.initialCandidates ? [...props.initialCandidates] : []
-  warnings.value = props.initialWarnings ? [...props.initialWarnings] : []
-  selected.value = null
-  searched.value = !!props.initialCandidates
-  error.value = ''
-  brokenImages.clear()
-}, { immediate: true })
-
-watch([query, source], () => {
-  searchGeneration += 1
+function clearResults() {
+  session.generation += 1
   searching.value = false
   selected.value = null
   candidates.value = []
   warnings.value = []
   searched.value = false
   error.value = ''
-}, { flush: 'sync' })
+  brokenImages.clear()
+}
+
+watch([query, source], clearResults, { flush: 'sync' })
+
+watch([() => props.open, () => props.game?.id, () => props.gameRevision, () => props.applying], () => {
+  const id = props.open ? props.game?.id : ''
+  if (!id) {
+    clearResults()
+    session.gameId = ''
+    session.minimized = false
+    return
+  }
+  if (session.gameId === id) {
+    if (!props.applying && session.expectedRevision !== props.gameRevision) {
+      clearResults()
+      error.value = '游戏资料已发生变化，请重新搜索。'
+    }
+    return
+  }
+  clearResults()
+  session.gameId = id
+  session.expectedRevision = props.gameRevision
+  query.value = props.initialQuery || props.game?.originalTitle || props.game?.title || ''
+  source.value = 'all'
+  candidates.value = props.initialCandidates ? [...props.initialCandidates] : []
+  warnings.value = props.initialWarnings ? [...props.initialWarnings] : []
+  searched.value = !!props.initialCandidates
+}, { immediate: true })
 
 async function search() {
-  if (props.applying || searching.value || !query.value.trim()) return
-  emit('search')
+  if (props.applying || searching.value || !query.value.trim() || !props.game) return
+  const id = props.game.id
+  session.expectedRevision = props.gameRevision
+  emit('search', id)
   searching.value = true
   searched.value = true
   error.value = ''
   selected.value = null
   candidates.value = []
   warnings.value = []
-  const generation = ++searchGeneration
+  const generation = ++session.generation
   try {
-    const result = await searchGameMetadata(query.value.trim(), source.value)
-    if (generation === searchGeneration && props.open) {
+    const result = await searchGameMetadata(query.value.trim(), source.value, id)
+    if (generation === session.generation && session.gameId === id) {
       candidates.value = result.candidates
       warnings.value = result.warnings
     }
   } catch (cause) {
-    if (generation === searchGeneration) error.value = cause instanceof Error ? cause.message : String(cause)
+    if (generation === session.generation) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    if (generation === searchGeneration) searching.value = false
+    if (generation === session.generation) searching.value = false
   }
 }
 
 function apply() {
-  if (selected.value && !props.applying && !props.readOnly) emit('apply', selected.value)
+  if (selected.value && !props.applying && !props.readOnly && session.expectedRevision === props.gameRevision) {
+    emit('apply', selected.value, session.expectedRevision)
+  }
 }
 
 function markBroken(url: string) { brokenImages.add(url) }

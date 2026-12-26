@@ -1,9 +1,9 @@
-use super::{lock_backend, Backend};
+use super::{model::unix_ms, GameState, LibrarySnapshot};
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -31,7 +31,11 @@ impl TrackedChild {
         }
 
         #[cfg(windows)]
-        return windows_job::JobHandle::spawn(executable, working_dir).map(|job| Self { job });
+        return windows_job::JobHandle::spawn(
+            &super::import::launch_path(executable),
+            &super::import::launch_path(working_dir),
+        )
+        .map(|job| Self { job });
 
         #[cfg(not(windows))]
         let child = Command::new(executable)
@@ -80,49 +84,86 @@ impl TrackedChild {
     }
 }
 
-pub(crate) fn start_monitor(
-    backend: Arc<Mutex<Backend>>,
-    game_id: String,
-    session_id: String,
-    mut child: TrackedChild,
-) {
+/// Start the monitor thread before creating the child. Failure to create a
+/// monitor can therefore never leave an untracked launched process.
+pub(super) fn launch(state: GameState, id: String) -> Result<LibrarySnapshot, String> {
+    let (ready, result) = mpsc::sync_channel(1);
     thread::Builder::new()
-        .name(format!("game-monitor-{game_id}"))
+        .name("game-monitor".into())
         .spawn(move || {
+            let reserved = id.clone();
+            let launch = match state.run(move |service| service.reserve_launch(&reserved)) {
+                Ok(launch) => launch,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let session_id = launch.session_id;
+            let mut child = match TrackedChild::spawn(&launch.executable, &launch.directory) {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = state.run(move |service| {
+                        service.cancel_launch(&id, &session_id);
+                        Ok(())
+                    });
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let started = unix_ms();
+            let game = id.clone();
+            let session = session_id.clone();
+            let response = state.run(move |service| service.started(&game, session, started));
+            // Keep tracking even if the caller navigated away, or the initial
+            // persistence failed after the process was already running.
+            let _ = ready.send(response);
             let mut last_heartbeat = Instant::now();
             let interrupted = loop {
                 thread::sleep(POLL_INTERVAL);
                 match child.is_running() {
-                    Ok(true) => {
-                        if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-                            let mut state = lock_backend(&backend);
-                            if let Err(error) = state.heartbeat_session(&session_id) {
-                                eprintln!(
-                                    "[YuaToolkit] 持久化游戏会话心跳失败 {}: {}",
-                                    session_id, error
-                                );
-                            }
-                            last_heartbeat = Instant::now();
+                    Ok(true) if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL => {
+                        let session = session_id.clone();
+                        if let Err(error) =
+                            state.run(move |service| service.heartbeat(&session, unix_ms()))
+                        {
+                            eprintln!("[YuaToolkit] 持久化游戏会话心跳失败 {session_id}: {error}");
                         }
+                        last_heartbeat = Instant::now();
                     }
+                    Ok(true) => (),
                     Ok(false) => break false,
                     Err(error) => {
-                        eprintln!("[YuaToolkit] 跟踪游戏进程失败 {}: {}", game_id, error);
+                        eprintln!("[YuaToolkit] 跟踪游戏进程失败 {id}: {error}");
                         break true;
                     }
                 }
             };
-            super::finish_monitored_session(&backend, &game_id, &session_id, interrupted, || {
+            if let Err(error) = finish_session(&state, id, session_id, interrupted, || {
                 thread::sleep(POLL_INTERVAL)
-            });
+            }) {
+                eprintln!("[YuaToolkit] 结束游戏会话失败: {error}");
+            }
         })
-        .map(|_| ())
-        .unwrap_or_else(|error| {
-            eprintln!(
-                "[YuaToolkit] 创建游戏进程监控线程失败，会话保留到重启恢复: {}",
-                error
-            );
-        });
+        .map_err(|error| format!("创建游戏进程监控线程失败: {error}"))?;
+    result
+        .recv()
+        .map_err(|_| "启动游戏时监控线程退出".to_string())?
+}
+
+pub(super) fn finish_session(
+    state: &GameState,
+    game_id: String,
+    session_id: String,
+    interrupted: bool,
+    wait_before_retry: impl FnOnce(),
+) -> Result<(), String> {
+    let pending = state.run(move |service| service.finish(&game_id, &session_id, interrupted))?;
+    if let Some(pending) = pending {
+        wait_before_retry();
+        state.run(move |service| service.retry_finish(&pending))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn reveal_target(game_id: &str, executable: &Path) -> Result<PathBuf, String> {
@@ -139,6 +180,9 @@ pub(crate) fn reveal_target(game_id: &str, executable: &Path) -> Result<PathBuf,
     {
         return Err("游戏可执行文件不是受支持的 EXE".to_string());
     }
+    #[cfg(windows)]
+    return Ok(super::import::launch_path(executable));
+    #[cfg(not(windows))]
     Ok(executable.to_path_buf())
 }
 

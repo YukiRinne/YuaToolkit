@@ -332,7 +332,7 @@ fn is_executable(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
 }
 
-fn path_key(path: &Path) -> String {
+pub(super) fn path_key(path: &Path) -> String {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let stripped = strip_verbatim_prefix(&canonical);
     let text = stripped.to_string_lossy();
@@ -345,11 +345,30 @@ fn path_key(path: &Path) -> String {
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(stripped) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
     }
+    if let Some(disk) = text.strip_prefix(r"\\?\") {
+        if disk.as_bytes().get(1..3) == Some(b":\\") && disk.as_bytes()[0].is_ascii_alphabetic() {
+            return PathBuf::from(disk);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+pub(super) fn launch_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    // Older runtimes reject verbatim executable paths and working directories.
+    // Never change the Windows spelling if it would direct us to another file.
+    let plain = strip_verbatim_prefix(path);
+    if plain != path
+        && plain.as_os_str().encode_wide().count() < 260
+        && fs::canonicalize(&plain).is_ok_and(|resolved| resolved == path)
+    {
+        return plain;
+    }
+    path.to_owned()
 }
 
 #[derive(Debug)]
@@ -362,6 +381,32 @@ struct Candidate {
 mod tests {
     use super::*;
     use crate::games::test_support::TestDir;
+
+    #[test]
+    fn verbatim_unc_keeps_its_server_and_device_paths_are_not_rewritten() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\game.exe")),
+            Path::new(r"\\server\share\game.exe")
+        );
+        let device = Path::new(r"\\?\Volume{abc}\game.exe");
+        assert_eq!(strip_verbatim_prefix(device), device);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_launch_uses_normal_paths_only_for_the_same_file_and_directory() {
+        let temp = TestDir::new("legacy-launch");
+        let exe = temp.path().join("game with spaces.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        for path in [temp.path(), &exe] {
+            let canonical = fs::canonicalize(path).unwrap();
+            let plain = launch_path(&canonical);
+            assert_eq!(plain, strip_verbatim_prefix(&canonical));
+            assert_eq!(fs::canonicalize(plain).unwrap(), canonical);
+        }
+        let missing = fs::canonicalize(temp.path()).unwrap().join("missing.exe");
+        assert_eq!(launch_path(&missing), missing);
+    }
 
     #[test]
     fn metadata_queries_remove_package_noise_but_keep_editions() {

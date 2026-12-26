@@ -158,6 +158,10 @@ pub struct PlaySession {
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySnapshot {
     pub version: u32,
+    // Runtime ordering only. Restoring a v1 file must invalidate pending work,
+    // even when its game IDs and modification timestamps match the current file.
+    pub revision: u64,
+    pub game_revisions: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only_reason: Option<String>,
     pub games: Vec<Game>,

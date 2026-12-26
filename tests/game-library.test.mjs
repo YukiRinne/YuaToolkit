@@ -78,14 +78,14 @@ function storeApiStubPlugin() {
   return {
     name: 'game-store-api-stub',
     setup(build) {
-      build.onResolve({ filter: /^(?:\.\.\/api\/games|\.\/src\/api\/games)$/ }, () => ({
+      build.onResolve({ filter: /^(?:(?:\.\.\/)+api\/games|\.\/src\/api\/games)$/ }, () => ({
         path: 'games-api',
         namespace: 'game-store-stub'
       }))
       build.onLoad({ filter: /.*/, namespace: 'game-store-stub' }, () => ({
         loader: 'js',
         contents: `
-          let refreshCalls = 0
+          const refreshArgs = []
           let updateCalls = 0
           let refreshPending = []
           let updatePending = []
@@ -94,6 +94,11 @@ function storeApiStubPlugin() {
           let metadataCalls = []
           let matchCalls = []
           let matchFailures = 0
+          const launchCalls = []
+          const matches = []
+          let launchResult, restoreResult, demoSnapshot
+          let manualSearch
+          const manualSearchCalls = []
 
           function clone(value) {
             return JSON.parse(JSON.stringify(value))
@@ -103,8 +108,9 @@ function storeApiStubPlugin() {
             return Promise.reject(new Error(name + ' unavailable in test'))
           }
 
-          export function getGameLibrary() {
-            refreshCalls += 1
+          export function getGameLibrary(sinceRevision) {
+            refreshArgs.push(sinceRevision)
+            if (demoSnapshot) return Promise.resolve(clone(demoSnapshot))
             return new Promise((resolve, reject) => {
               refreshPending.push({ resolve, reject })
             })
@@ -125,9 +131,15 @@ function storeApiStubPlugin() {
           export function removeGame(id) {
             if (!importSnapshot) return unavailable('removeGame')
             importSnapshot.games = importSnapshot.games.filter(game => game.id !== id)
+            delete importSnapshot.gameRevisions[id]
+            importSnapshot.revision += 1
             return Promise.resolve(clone(importSnapshot))
           }
-          export function searchGameMetadata() { return unavailable('searchGameMetadata') }
+          export function searchGameMetadata(query, source, gameId) {
+            manualSearchCalls.push({ query, source, gameId })
+            return manualSearch ? Promise.resolve(manualSearch) : unavailable('searchGameMetadata')
+          }
+          export function revealGame() { return unavailable('revealGame') }
           export function searchImportGameMetadata(id) {
             metadataCalls.push(id)
             const result = metadataResults[id]
@@ -135,11 +147,15 @@ function storeApiStubPlugin() {
             if (result instanceof Promise) return result
             return result ? Promise.resolve({ warnings: [], ...clone(result) }) : unavailable('searchImportGameMetadata')
           }
-          export function applyGameMetadata(id, candidate) {
-            matchCalls.push({ id, candidate: clone(candidate) })
+          export function applyGameMetadata(id, candidate, expectedRevision) {
+            matchCalls.push({ id, candidate: clone(candidate), expectedRevision })
+            if (matches.length) return matches.shift()
             if (matchFailures > 0) { matchFailures -= 1; return Promise.reject(new Error('资料保存失败')) }
             if (!importSnapshot) return unavailable('applyGameMetadata')
+            if (importSnapshot.gameRevisions[id] !== expectedRevision) return Promise.reject(new Error('游戏资料已发生变化'))
             const game = importSnapshot.games.find(game => game.id === id)
+            importSnapshot.gameRevisions[id] += 1
+            importSnapshot.revision += 1
             game.title = candidate.title
             game.coverPath = candidate.coverUrl
             game.description = '中文作品介绍'
@@ -149,11 +165,14 @@ function storeApiStubPlugin() {
             return Promise.resolve(clone(importSnapshot))
           }
           export function pickGameImage() { return unavailable('pickGameImage') }
-          export function launchGame() { return unavailable('launchGame') }
+          export function launchGame(id) {
+            launchCalls.push(id)
+            return launchResult ? Promise.resolve(launchResult) : unavailable('launchGame')
+          }
           export function addPlayRecord() { return unavailable('addPlayRecord') }
           export function deletePlayRecord() { return unavailable('deletePlayRecord') }
           export function exportGameLibrary() { return unavailable('exportGameLibrary') }
-          export function importGameLibrary() { return unavailable('importGameLibrary') }
+          export function importGameLibrary() { return restoreResult ? Promise.resolve(restoreResult) : unavailable('importGameLibrary') }
 
           export function assertLibrarySnapshot(value) {
             if (!value || value.version !== 1 || !Array.isArray(value.games)) {
@@ -174,6 +193,8 @@ function storeApiStubPlugin() {
           export function createDemoLibrary() {
             return {
               version: 1,
+              revision: 1,
+              gameRevisions: {},
               games: [],
               sessions: [],
               activeGameIds: [],
@@ -181,7 +202,8 @@ function storeApiStubPlugin() {
             }
           }
 
-          export function saveBrowserLibrary() {
+          export function saveBrowserLibrary(snapshot, expectedRevision) {
+            demoSnapshot = { ...snapshot, revision: expectedRevision + 1 }
             return true
           }
 
@@ -190,7 +212,14 @@ function storeApiStubPlugin() {
             metadataCalls: () => clone(metadataCalls),
             matchCalls: () => clone(matchCalls),
             failNextMatch() { matchFailures += 1 },
-            refreshCalls: () => refreshCalls,
+            delayMatch(promise) { matches.push(promise) },
+            setManualSearch(result) { manualSearch = result },
+            manualSearchCalls: () => [...manualSearchCalls],
+            setLaunchResult(snapshot) { launchResult = snapshot },
+            setRestoreResult(snapshot) { restoreResult = snapshot },
+            launchCalls: () => [...launchCalls],
+            refreshCalls: () => refreshArgs.length,
+            refreshArgs: () => [...refreshArgs],
             updateCalls: () => updateCalls,
             resolveRefresh(snapshot) {
               const entries = refreshPending
@@ -219,10 +248,12 @@ function storeApiStubPlugin() {
   }
 }
 
-function snapshotWithGame(title = 'First') {
+function snapshotWithGame(title = 'First', revision = 1) {
   const timestamp = Date.UTC(2026, 0, 1)
   return {
     version: 1,
+    revision,
+    gameRevisions: { 'game-1': revision },
     games: [
       {
         id: 'game-1',
@@ -391,6 +422,8 @@ test('browser API persists an empty or explicit demo library and blocks unsafe i
   const empty = await api.getGameLibrary()
   assert.deepEqual(empty, {
     version: 1,
+    revision: 1,
+    gameRevisions: {},
     games: [],
     sessions: [],
     activeGameIds: [],
@@ -414,7 +447,9 @@ test('browser API persists an empty or explicit demo library and blocks unsafe i
   )
 
   assert.equal(api.saveBrowserLibrary(demo), true)
-  assert.deepEqual(await api.getGameLibrary(), demo)
+  assert.deepEqual(await api.getGameLibrary(), {
+    ...demo, revision: 2, gameRevisions: Object.fromEntries(demo.games.map(game => [game.id, 2]))
+  })
 
   const patched = await api.updateGame('demo-starlit-corridor', {
     title: '星落回廊：重制版',
@@ -503,7 +538,7 @@ test('refresh failure preserves the last valid snapshot and later success clears
   storeBundle.setActivePinia(storeBundle.createPinia())
   const store = storeBundle.useGameStore()
   store.ingest(snapshotWithGame('Known good'))
-  const tagged = snapshotWithGame('Known good')
+  const tagged = snapshotWithGame('Known good', 2)
   tagged.games[0].tags = [{ name: 'Mystery', source: 'vndb' }]
   store.ingest(tagged)
   store.keyword = '悬疑'
@@ -517,7 +552,7 @@ test('refresh failure preserves the last valid snapshot and later success clears
   assert.equal(store.games[0].title, 'Known good')
 
   const successfulRefresh = store.refresh()
-  storeBundle.apiTest.resolveRefresh(snapshotWithGame('Recovered'))
+  storeBundle.apiTest.resolveRefresh(snapshotWithGame('Recovered', 3))
   assert.equal(await successfulRefresh, true)
   assert.equal(store.error, '')
   assert.equal(store.games[0].title, 'Recovered')
@@ -579,6 +614,8 @@ test('store rejects invalid record input before invoking the API', async () => {
     store.addRecord('game-1', Date.now(), Number.NaN),
     /游玩时长/
   )
+  await assert.rejects(store.addRecord('game-1', 1000, 0), /正整数/)
+  await assert.rejects(store.addRecord('game-1', 1000, 0.5), /正整数/)
   await assert.rejects(
     store.patch('game-1', { title: '' }),
     /title/
@@ -609,7 +646,7 @@ test('search index is reused across queries and rebuilt after game data changes'
     assert.equal(store.filteredGames.length, keyword === 'missing' ? 0 : 1)
   }
   assert.equal(reads, initialReads)
-  store.ingest(snapshotWithGame('Replacement'))
+  store.ingest(snapshotWithGame('Replacement', 2))
   store.keyword = '校园'
   assert.equal(store.filteredGames.length, 0)
   store.keyword = 'Replacement'
@@ -686,6 +723,7 @@ test('batch choices preserve the target IDs and skipping proceeds to the next im
   const { bundle, store } = await importStore('game-import-batch')
   const snapshot = snapshotWithGame('First local')
   snapshot.games.push({ ...snapshot.games[0], id: 'game-2', title: 'Second local' })
+  snapshot.gameRevisions['game-2'] = 1
   bundle.apiTest.configureImport(snapshot, {
     'game-1': { query: 'First', candidates: [metadataCandidate(1), metadataCandidate(2)] },
     'game-2': { query: 'Second', candidates: [metadataCandidate(3)] }
@@ -787,7 +825,7 @@ test('read failures and read-only snapshots block writes until a writable snapsh
   assert.equal(store.games[0].title, 'Future library')
   for (const action of [
     () => store.patch('game-1', { favorite: true }), () => store.remove('game-1'),
-    () => store.match('game-1', metadataCandidate(1)), () => store.launch('game-1'),
+    () => store.match('game-1', metadataCandidate(1), 1), () => store.launch('game-1'),
     () => store.importFolder(), () => store.setImage('game-1', 'cover'),
     () => store.addRecord('game-1', 1000, 10), () => store.deleteRecord('s'),
     () => store.restoreBackup(), () => store.exportBackup()
@@ -796,7 +834,7 @@ test('read failures and read-only snapshots block writes until a writable snapsh
   assert.equal(api.matchCalls().length, 0)
   assert.equal(store.games[0].favorite, false)
   const third = store.refresh()
-  api.resolveRefresh({ ...snapshotWithGame(), games: [] })
+  api.resolveRefresh({ ...snapshotWithGame('Empty', 2), games: [], gameRevisions: {} })
   assert.equal(await third, true)
   assert.equal(store.readOnlyReason, '')
   assert.equal(store.error, '')
@@ -880,7 +918,7 @@ test('metadata dialog keeps a manual choice and an active search across same-gam
   const { content } = compileScript(descriptor, { id: 'metadata-dialog' })
   const bundle = await importBundle('game-metadata-dialog', {
     stdin: {
-      contents: content + "\nexport { reactive, nextTick, effectScope } from 'vue'; export { setResponse } from '@tauri-apps/api/tauri'",
+      contents: content + "\nexport { reactive, nextTick, effectScope } from 'vue'; export { setResponse } from '@tauri-apps/api/tauri'; export { useGameStore } from '../../stores/games'; export { createPinia, setActivePinia } from 'pinia'",
       loader: 'ts', resolveDir: path.dirname(filename)
     },
     plugins: [tauriStubPlugin(), {
@@ -895,7 +933,9 @@ test('metadata dialog keeps a manual choice and an active search across same-gam
   })
   const scope = bundle.effectScope()
   t.after(() => scope.stop())
+  bundle.setActivePinia(bundle.createPinia())
   const props = bundle.reactive({
+    session: bundle.useGameStore().metadataDialog, gameRevision: 7, background: false,
     open: true, game: { id: 'A', title: 'Local' }, readOnly: false, applying: false,
     initialCandidates: [metadataCandidate(1), metadataCandidate(2)], initialWarnings: ['来源不完整']
   })
@@ -907,7 +947,7 @@ test('metadata dialog keeps a manual choice and an active search across same-gam
   props.game = { ...props.game, title: 'Refreshed' }
   await bundle.nextTick()
   state.apply()
-  assert.deepEqual(actions, [['apply', metadataCandidate(2)]])
+  assert.deepEqual(actions, [['apply', metadataCandidate(2), 7]])
   props.readOnly = true
   state.apply()
   assert.equal(actions.length, 1)
@@ -937,11 +977,27 @@ test('metadata dialog keeps a manual choice and an active search across same-gam
   assert.deepEqual(state.candidates.value, [])
   assert.deepEqual(state.warnings.value, [])
   assert.equal(state.searching.value, false)
+
+  bundle.setResponse(new Promise(resolve => { respond = resolve }))
+  const obsolete = state.search()
+  props.gameRevision += 1
+  await bundle.nextTick()
+  respond({ query: 'Next game', candidates: [metadataCandidate(5)], warnings: [] })
+  await obsolete
+  assert.deepEqual(state.candidates.value, [])
+  assert.match(state.error.value, /重新搜索/)
+
+  bundle.setResponse({ query: 'Next game', candidates: [metadataCandidate(6)], warnings: [] })
+  await state.search()
+  state.selected.value = state.candidates.value[0]
+  state.apply()
+  assert.deepEqual(actions.at(-1), ['apply', metadataCandidate(6), 8])
 })
 
 function twoImportedGames() {
   const snapshot = snapshotWithGame('A')
   snapshot.games.push({ ...snapshot.games[0], id: 'game-2', title: 'B' })
+  snapshot.gameRevisions['game-2'] = 1
   return snapshot
 }
 
@@ -1022,4 +1078,341 @@ test('a temporary read failure preserves a pending choice and a writable refresh
   assert.deepEqual(api.metadataCalls(), ['game-1', 'game-2'])
   assert.deepEqual(api.matchCalls().map(call => call.id), ['game-2'])
   assert.deepEqual(store.importMetadataSummary, { total: 2, matched: 1, skipped: 1, incomplete: 0 })
+})
+
+function deferred() {
+  let resolve, reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
+test('unchanged refreshes preserve snapshot identity and recover reads without discarding pending choices', async () => {
+  const { bundle, store } = await importStore('game-incremental-poll')
+  const api = bundle.apiTest
+  const firstRead = store.refresh()
+  api.resolveRefresh(snapshotWithGame('Game', 5))
+  await firstRead
+  const known = store.snapshot
+  const failed = store.refresh()
+  api.rejectRefresh('Read unavailable')
+  assert.equal(await failed, false)
+  assert.ok(store.readOnlyReason)
+  const unchanged = store.refresh()
+  api.resolveRefresh(null)
+  assert.equal(await unchanged, true)
+  assert.equal(store.readOnlyReason, '')
+  assert.equal(store.snapshot, known)
+  const repeat = store.refresh()
+  api.resolveRefresh(snapshotWithGame('Game', 5))
+  await repeat
+  assert.equal(store.snapshot, known)
+  assert.deepEqual(api.refreshArgs(), [undefined, 5, 5, 5])
+  const regressed = store.refresh()
+  api.resolveRefresh(snapshotWithGame('Earlier', 4))
+  assert.equal(await regressed, false)
+  assert.match(store.readOnlyReason, /修订号已回退/)
+  assert.equal(store.snapshot, known)
+})
+
+test('an earlier committed metadata reply cannot roll back a newer launch or block refreshes', async () => {
+  const { bundle, store } = await importStore('game-out-of-order')
+  const api = bundle.apiTest
+  store.ingest(twoImportedGames())
+  const reply = deferred()
+  api.delayMatch(reply.promise)
+  const pending = store.match('game-1', metadataCandidate(1), 1)
+  const earlier = twoImportedGames()
+  earlier.games[0].title = 'Applied A'
+  earlier.revision = earlier.gameRevisions['game-1'] = 2
+  const later = structuredClone(earlier)
+  later.revision = 3
+  later.activeGameIds = ['game-2']
+  later.sessions = [{ ...session('active', 1000, null), gameId: 'game-2' }]
+  api.setLaunchResult(later)
+  const launch = store.launch('game-2')
+  await settledImports()
+  assert.deepEqual(api.launchCalls(), ['game-2'])
+  await launch
+  const poll = store.refresh()
+  assert.deepEqual(api.refreshArgs(), [3])
+  api.resolveRefresh(null)
+  await poll
+  const latest = store.snapshot
+  reply.resolve(earlier)
+  await pending
+  assert.equal(store.snapshot, latest)
+  assert.equal(store.games[0].title, 'Applied A')
+  assert.deepEqual(store.activeGameIds, ['game-2'])
+  assert.equal(api.matchCalls()[0].expectedRevision, 1)
+})
+
+test('a failed queued edit does not suppress the previous successful save to the same game', async () => {
+  const { bundle, store } = await importStore('game-queued-save-failure')
+  const api = bundle.apiTest
+  store.ingest(snapshotWithGame('Original'))
+  const first = store.patch('game-1', { title: 'Saved' })
+  const second = store.patch('game-1', { title: 'Rejected' })
+  await settledImports()
+  assert.equal(api.updateCalls(), 1)
+  api.resolveUpdate(snapshotWithGame('Saved', 2))
+  await first
+  assert.equal(store.games[0].title, 'Saved')
+  assert.equal(api.updateCalls(), 2)
+  api.rejectUpdate(new Error('Write failed'))
+  await assert.rejects(second, /Write failed/)
+  assert.equal(store.games[0].title, 'Saved')
+  assert.equal(store.error, 'Write failed')
+})
+
+test('editing during a slow import search invalidates the candidate and allows a new search', async () => {
+  const { bundle, store } = await importStore('game-edit-during-search')
+  const api = bundle.apiTest
+  const search = deferred()
+  api.configureImport(snapshotWithGame('Original'), { 'game-1': search.promise })
+  await store.importFiles()
+  assert.equal(store.importMetadataJob.status, 'searching')
+  const edit = store.patch('game-1', { title: 'Edited' })
+  await settledImports()
+  api.resolveUpdate(snapshotWithGame('Edited', 2))
+  await edit
+  search.resolve({ query: 'Original', candidates: [metadataCandidate(1)], warnings: [] })
+  await settledImports()
+  assert.equal(store.importMetadataJob.status, 'choosing')
+  assert.match(store.importMetadataJob.error, /重新搜索/)
+  assert.deepEqual(store.importMetadataJob.candidates, [])
+  assert.deepEqual(api.matchCalls(), [])
+  assert.equal(await store.applyImportMetadata(metadataCandidate(1), 1), false)
+  assert.deepEqual(api.matchCalls(), [])
+  store.beginMetadataSearch('game-1')
+  api.delayMatch(Promise.resolve(snapshotWithGame('New match', 3)))
+  assert.equal(await store.applyImportMetadata(metadataCandidate(2), 2), true)
+  assert.equal(store.games[0].title, 'New match')
+  assert.equal(api.matchCalls()[0].expectedRevision, 2)
+})
+
+test('late applications cannot replace edited, removed or restored games, or claim a superseded result', async () => {
+  const { bundle, store } = await importStore('game-stale-application')
+  const api = bundle.apiTest
+  store.ingest(snapshotWithGame('Original'))
+  for (const [index, change] of ['edit', 'restore', 'remove', 'new search'].entries()) {
+    const base = 1 + 3 * index
+    store.ingest(snapshotWithGame('Original', base))
+    const late = deferred()
+    api.delayMatch(late.promise)
+    const attempt = store.match('game-1', metadataCandidate(1), base)
+    const current = snapshotWithGame('Current', base + 2)
+    if (change === 'edit') {
+      const edit = store.patch('game-1', { title: 'Current' })
+      await settledImports()
+      api.resolveUpdate(current)
+      await edit
+    } else if (change === 'restore') {
+      api.setRestoreResult(current)
+      assert.equal(await store.restoreBackup(), true)
+    } else if (change === 'remove') {
+      api.configureImport(snapshotWithGame('Original', base + 1), {})
+      await store.remove('game-1')
+    } else {
+      store.beginMetadataSearch('game-1')
+      store.ingest(current)
+    }
+    late.resolve(snapshotWithGame('Old', base + 1))
+    await assert.rejects(attempt, /重新搜索/)
+    assert.equal(store.snapshot.revision, base + 2)
+    assert.equal(store.games[0]?.title, change === 'remove' ? undefined : 'Current')
+  }
+})
+
+// Compile the actual library, detail, matching and collection controls. A tiny
+// in-memory Vue host replaces WebView2 while network and process calls stay mocked.
+async function mountGameLibrary(t, name) {
+  const ui = await importBundle(name, {
+    stdin: {
+      contents: `
+        export { default as Library } from './src/components/GameLibrary.vue'
+        export { useGameStore } from './src/stores/games'
+        export { apiTest } from './src/api/games'
+        export { createPinia } from 'pinia'
+        export { createRenderer, nextTick } from 'vue'
+      `,
+      loader: 'ts', resolveDir: root
+    },
+    plugins: [storeApiStubPlugin(), toolsStubPlugin(), {
+      name: 'library-controls',
+      setup(build) {
+        build.onLoad({ filter: /\.vue$/ }, ({ path: filename }) => {
+          const name = path.basename(filename)
+          if (name === 'GameDialog.vue') return {
+            contents: "import { h } from 'vue'; export default { props: ['open'], setup(p,{slots}) {return () => p.open ? h('dialog', [slots.default?.(), slots.footer?.()]) : null} }"
+          }
+          if (!['GameLibrary.vue', 'GameDetailsDrawer.vue', 'GameMetadataDialog.vue', 'GameCollection.vue'].includes(name)) {
+            return { contents: 'export default () => null' }
+          }
+          const { descriptor } = parse(readFileSync(filename, 'utf8'), { filename })
+          const compiled = compileScript(descriptor, { id: name, inlineTemplate: true })
+          return { contents: compiled.content, loader: 'ts' }
+        })
+        build.onLoad({ filter: /\.css$/ }, () => ({ contents: '' }))
+        build.onResolve({ filter: /^naive-ui$|\/stores\/preferences$/ }, () => ({ path: 'stub', namespace: 'library' }))
+        build.onLoad({ filter: /.*/, namespace: 'library' }, () => ({ contents: `
+          export const usePreferencesStore = () => ({gameView: 'grid', gameTagTranslation: true})
+          export const useMessage = () => ({success() {}, warning() {}, error() {}, info() {}})
+        ` }))
+      }
+    }]
+  })
+  const node = (tag, text = '') => ({
+    tag, tagName: tag.toUpperCase(), text, props: {}, children: [], addEventListener() {},
+    get options() { return this.children.filter(child => child.tag === 'option') }
+  })
+  const remove = el => {
+    if (!el.parent) return
+    const siblings = el.parent.children
+    siblings.splice(siblings.indexOf(el), 1)
+    el.parent = null
+  }
+  const renderer = ui.createRenderer({
+    createElement: tag => node(tag), createText: value => node('#text', value), createComment: () => node('#comment'),
+    setText: (el, value) => { el.text = value }, setElementText: (el, value) => { el.text = value; el.children = [] },
+    patchProp(el, key, _, value) { el.props[key] = value; if (key === 'value') el.value = value },
+    insert(el, parent, anchor) {
+      remove(el)
+      el.parent = parent
+      parent.children.splice(anchor ? parent.children.indexOf(anchor) : parent.children.length, 0, el)
+    },
+    remove, parentNode: el => el.parent,
+    nextSibling: el => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null
+  })
+  const originalWindow = globalThis.window, originalDocument = globalThis.document
+  globalThis.window = { setInterval: () => 1, clearInterval() {} }
+  globalThis.document = { activeElement: null }
+  const pinia = ui.createPinia()
+  let app
+  t.after(() => { app.unmount(); globalThis.window = originalWindow; globalThis.document = originalDocument })
+  const container = node('root')
+  const store = ui.useGameStore(pinia)
+  store.ingest(twoImportedGames())
+  const flush = async () => { await settledImports(); await ui.nextTick() }
+  const remount = async () => {
+    app?.unmount()
+    app = renderer.createApp(ui.Library).use(pinia)
+    app.component('n-button', () => null).component('n-dropdown', () => null)
+    app.mount(container)
+    ui.apiTest.resolveRefresh(null)
+    await flush()
+  }
+  await remount()
+  const flatten = el => [el, ...el.children.flatMap(flatten)]
+  const text = el => (el.text + el.children.map(text).join('')).trim()
+  const find = predicate => flatten(container).find(predicate)
+  const click = async label => {
+    const button = find(el => el.tag === 'button' && (el.props['aria-label'] === label || text(el) === label))
+    assert.ok(button, 'Missing button: ' + label)
+    assert.ok(!button.props.disabled, 'Disabled button: ' + label)
+    button.props.onClick({})
+    await flush()
+  }
+  return { api: ui.apiTest, store, find, click, flush, remount }
+}
+
+test('the actual game controls can launch B and reopen A while its selected metadata is being applied', async t => {
+  const { api, store, find, click, flush } = await mountGameLibrary(t, 'game-library-controls')
+  const work = deferred()
+  api.delayMatch(work.promise)
+  api.setManualSearch({ query: 'A', candidates: [metadataCandidate(1), metadataCandidate(2)], warnings: [] })
+  await click('查看 A 的资料')
+  await click('匹配网络资料')
+  find(el => el.tag === 'form').props.onSubmit({ preventDefault() {} })
+  await flush()
+  assert.deepEqual(api.manualSearchCalls(), [{ query: 'A', source: 'all', gameId: 'game-1' }])
+  find(el => el.props.role === 'radio').props.onClick({})
+  await flush()
+  await click('应用所选资料')
+  assert.equal(api.matchCalls().length, 1)
+  assert.equal(api.matchCalls()[0].expectedRevision, 1)
+  await click('转到后台')
+  assert.equal(find(el => el.tag === 'dialog'), undefined)
+  const launch = twoImportedGames()
+  launch.revision = 2
+  launch.activeGameIds = ['game-2']
+  launch.sessions = [{ ...session('playing', 1000, null), gameId: 'game-2' }]
+  api.setLaunchResult(launch)
+  await click('启动 B')
+  assert.deepEqual(api.launchCalls(), ['game-2'])
+  assert.deepEqual(store.activeGameIds, ['game-2'])
+  await click('查看匹配进度')
+  assert.ok(find(el => el.props.role === 'radio' && el.props['aria-checked']))
+  assert.equal(store.metadataDialog.applying, true)
+  const applied = structuredClone(launch)
+  applied.revision = 3
+  applied.gameRevisions['game-1'] = 2
+  applied.games[0].title = 'Applied A'
+  work.resolve(applied)
+  await flush()
+  assert.equal(store.games[0].title, 'Applied A')
+  assert.equal(find(el => el.tag === 'dialog'), undefined)
+  assert.deepEqual(store.activeGameIds, ['game-2'])
+})
+
+test('background search survives navigation and reopens on its original game after another is selected', async t => {
+  const { api, store, find, click, flush, remount } = await mountGameLibrary(t, 'game-library-navigation')
+  const work = deferred()
+  api.setManualSearch(work.promise)
+  await click('查看 A 的资料')
+  await click('匹配网络资料')
+  find(el => el.tag === 'form').props.onSubmit({ preventDefault() {} })
+  await flush()
+  await click('转到后台')
+  await click('选择 B')
+  assert.equal(store.selectedId, 'game-2')
+  await remount()
+  assert.equal(store.metadataDialog.searching, true)
+  work.resolve({ query: 'A', candidates: [metadataCandidate(5)], warnings: ['部分结果'] })
+  await flush()
+  assert.equal(find(el => el.tag === 'dialog'), undefined)
+  await click('查看匹配进度')
+  assert.equal(store.metadataDialog.gameId, 'game-1')
+  assert.deepEqual(store.metadataDialog.warnings, ['部分结果'])
+  assert.ok(find(el => el.props.role === 'radio'))
+  find(el => el.props.role === 'radio').props.onClick({})
+  await flush()
+  const change = twoImportedGames()
+  change.games[0].title = 'Edited while matching'
+  change.revision = change.gameRevisions['game-1'] = 2
+  store.ingest(change)
+  await flush()
+  assert.equal(find(el => el.props.role === 'radio'), undefined)
+  assert.match(store.metadataDialog.error, /重新搜索/)
+  assert.deepEqual(api.matchCalls(), [])
+})
+
+test('a failed background application retains the selection across remount and can be retried', async t => {
+  const { api, store, find, click, flush, remount } = await mountGameLibrary(t, 'game-library-retry')
+  const work = deferred()
+  api.setManualSearch({ query: 'A', candidates: [metadataCandidate(4)], warnings: [] })
+  api.delayMatch(work.promise)
+  await click('查看 A 的资料')
+  await click('匹配网络资料')
+  find(el => el.tag === 'form').props.onSubmit({ preventDefault() {} })
+  await flush()
+  find(el => el.props.role === 'radio').props.onClick({})
+  await flush()
+  await click('应用所选资料')
+  await click('转到后台')
+  await remount()
+  work.reject(new Error('保存失败'))
+  await flush()
+  assert.equal(store.metadataDialog.applyError, '保存失败')
+  assert.equal(store.metadataDialog.applying, false)
+  assert.equal(store.games[0].title, 'A')
+  await click('查看匹配进度')
+  assert.ok(find(el => el.props.role === 'radio' && el.props['aria-checked']))
+  const retry = twoImportedGames()
+  retry.games[0].title = 'Retry succeeded'
+  retry.revision = retry.gameRevisions['game-1'] = 2
+  api.delayMatch(Promise.resolve(retry))
+  await click('应用所选资料')
+  assert.equal(store.games[0].title, 'Retry succeeded')
+  assert.equal(store.metadataDialog.applyError, '')
+  assert.equal(find(el => el.tag === 'dialog'), undefined)
 })

@@ -75,10 +75,10 @@
             <span class="topbar-divider" aria-hidden="true"></span>
             <span
               class="status-pill"
-              :class="{ error: !!(isGamePage ? gameStore.error : store.error), busy: isGamePage ? gameStore.loading : store.loading }"
+              :class="statusClass"
               :title="statusText"
             >
-              <span class="status-dot" :class="{ error: !!(isGamePage ? gameStore.error : store.error), busy: isGamePage ? gameStore.loading : store.loading }"></span>
+              <span class="status-dot" :class="statusClass"></span>
               <span class="status-text">{{ statusText }}</span>
             </span>
           </div>
@@ -214,21 +214,36 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { useMessage, type DropdownOption, type InputInst } from 'naive-ui'
 import ToolGrid from './ToolGrid.vue'
 import Settings from './Settings.vue'
 import AppIcon from './AppIcon.vue'
 import WorkbenchArt from './WorkbenchArt.vue'
 import { useToolStore, type NavKey } from '../stores/tools'
-import { useGameStore } from '../stores/games'
+import type { useGameStore } from '../stores/games'
 import { appVersion, usePreferencesStore } from '../stores/preferences'
 import type { Tool } from '../types/tool'
 import { launchTool, openToolsDir, revealTool } from '../api/tools'
-const GameLibrary = defineAsyncComponent(() => import('./GameLibrary.vue'))
+
+// Load the translated game search index with the game page. The toolbar can
+// receive input while the page loads and keeps its summary after navigating away.
+const pinia = getActivePinia()
+const gameSummary = shallowRef<ReturnType<typeof useGameStore>>()
+const pendingGameKeyword = ref<string>()
+const GameLibrary = defineAsyncComponent(async () => {
+  const [page, { useGameStore }] = await Promise.all([
+    import('./GameLibrary.vue'),
+    import('../stores/games'),
+  ])
+  const games = useGameStore(pinia)
+  if (pendingGameKeyword.value !== undefined) games.keyword = pendingGameKeyword.value
+  gameSummary.value = games
+  return page.default
+})
 
 const store = useToolStore()
-const gameStore = useGameStore()
 const preferences = usePreferencesStore()
 const message = useMessage()
 const navCollapsed = ref(true)
@@ -260,12 +275,21 @@ const currentPageTitle = computed(() => store.currentNav === 'settings' ? '设�
 const isToolsPage = computed(() => ['home', 'unpack', 'compose'].includes(store.currentNav))
 const isGamePage = computed(() => store.currentNav === 'games')
 const searchKeyword = computed({
-  get: () => isGamePage.value ? gameStore.keyword : store.keyword,
-  set: (value: string) => { if (isGamePage.value) gameStore.keyword = value; else store.keyword = value },
+  get: () => isGamePage.value ? gameSummary.value?.keyword ?? pendingGameKeyword.value ?? '' : store.keyword,
+  set(value: string) {
+    if (!isGamePage.value) store.keyword = value
+    else if (gameSummary.value) gameSummary.value.keyword = value
+    else pendingGameKeyword.value = value
+  },
 })
+const statusClass = computed(() => ({
+  error: !!(isGamePage.value ? gameSummary.value?.error : store.error),
+  busy: isGamePage.value ? gameSummary.value?.loading ?? true : store.loading,
+}))
 const statusText = computed(() => {
   if (isGamePage.value) {
-    if (gameStore.loading) return '正在读取游戏库…'
+    const gameStore = gameSummary.value
+    if (!gameStore || gameStore.loading) return '正在读取游戏库…'
     if (gameStore.error) return '游戏库更新失败，请重试'
     if (gameStore.readOnlyReason) return `游戏库为只读 · ${gameStore.games.length} 部作品`
     return `游戏库已就绪 · ${gameStore.games.length} 部作品${gameStore.activeGameIds.length ? ` · ${gameStore.activeGameIds.length} 部运行中` : ''}`
@@ -298,7 +322,7 @@ function navCount(key: NavKey) {
     const n = addedTools.value.filter(t => t.category === '立绘 / CG 合成').length
     return n > 0 ? n : null
   }
-  if (key === 'games') return gameStore.games.length > 0 ? gameStore.games.length : null
+  if (key === 'games') return gameSummary.value?.games.length || null
   return null
 }
 function shortCategory(name: string) { return name === '立绘 / CG 合成' ? '立绘合成' : name }

@@ -19,8 +19,6 @@ export interface CalendarMonthSummary {
   longestSessionSeconds: number
 }
 
-const tagLookup = new Map<string, string>()
-
 function normalizeTag(value: string): string {
   return value
     .normalize('NFKC')
@@ -32,21 +30,25 @@ function normalizeTag(value: string): string {
     .trim()
 }
 
-function addTags(source: Record<string, unknown>): void {
-  // Raw-key order resolves normalized aliases consistently with the backend.
-  for (const name of Object.keys(source).sort()) {
-    const translated = source[name]
-    if (name.startsWith('_') || typeof translated !== 'string' || !translated.trim()) continue
-    const canonical = normalizeTag(name)
-    if (canonical) tagLookup.set(canonical, translated.trim())
+function buildTagLookup(...sources: Record<string, unknown>[]): ReadonlyMap<string, string> {
+  const lookup = new Map<string, string>()
+  for (const source of sources) {
+    // Raw-key order resolves normalized aliases consistently with the backend.
+    for (const name of Object.keys(source).sort()) {
+      const translated = source[name]
+      if (name.startsWith('_') || typeof translated !== 'string' || !translated.trim()) continue
+      const canonical = normalizeTag(name)
+      if (canonical) lookup.set(canonical, translated.trim())
+    }
   }
+  return lookup
 }
 
-addTags(importedTagGlossary)
-addTags(glossary.tags)
+let tagLookup: ReadonlyMap<string, string> | undefined
 
 function lookupTag(name: string): string | undefined {
   if (typeof name !== 'string' || name.trim() === '') return undefined
+  tagLookup ??= buildTagLookup(importedTagGlossary, glossary.tags)
   return tagLookup.get(normalizeTag(name))
 }
 

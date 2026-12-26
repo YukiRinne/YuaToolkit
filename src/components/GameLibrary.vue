@@ -16,7 +16,7 @@
       <div class="gl-page-actions">
         <n-button :loading="busy === 'refresh'" :disabled="!!busy" @click="refreshLibrary()"><template #icon><AppIcon name="refresh" :size="16" /></template>刷新游戏库</n-button>
         <n-dropdown trigger="click" :options="importOptions" @select="handleLibraryAction">
-          <n-button type="primary" :loading="busy === 'files' || busy === 'folder'" :disabled="libraryActionsBlocked"><template #icon><AppIcon name="plus" :size="16" /></template>添加游戏<AppIcon name="chevronDown" :size="12" /></n-button>
+          <n-button type="primary" :loading="busy === 'files' || busy === 'folder'" :disabled="importBlocked"><template #icon><AppIcon name="plus" :size="16" /></template>添加游戏<AppIcon name="chevronDown" :size="12" /></n-button>
         </n-dropdown>
         <n-dropdown trigger="click" :options="backupOptions" @select="handleLibraryAction">
           <button type="button" class="gl-icon-button gl-library-more" aria-label="更多游戏库操作" title="备份与恢复" :disabled="libraryActionsBlocked"><AppIcon name="more" :size="18" /></button>
@@ -69,6 +69,14 @@
     />
 
     <div class="gl-library-body">
+      <div v-if="metadataTarget && metadata.minimized" class="gl-import-notice gl-metadata-task" role="status" aria-live="polite">
+        <span v-if="metadata.searching || metadataApplying" class="gl-spinner gl-spinner--small"></span>
+        <AppIcon v-else name="sparkles" :size="17" />
+        <div><strong>{{ metadataTarget.title }} · {{ metadataApplying ? '正在更新资料' : metadata.searching ? '正在搜索资料' : '资料匹配等待确认' }}</strong>
+          <p v-if="metadataApplyError || metadata.error">{{ metadataApplyError || metadata.error }}</p>
+        </div>
+        <button type="button" class="gl-text-button" @click="metadata.minimized = false">查看匹配进度</button>
+      </div>
       <div v-if="store.importMetadataSummary" class="gl-import-notice" :class="{ 'has-warnings': store.importMetadataSummary.incomplete > 0 }" role="status" aria-live="polite">
         <span v-if="store.importMetadataJob && !readOnly && store.importMetadataJob.status !== 'choosing'" class="gl-spinner gl-spinner--small"></span>
         <AppIcon v-else :name="store.importMetadataJob ? 'sparkles' : 'check'" :size="17" />
@@ -183,30 +191,23 @@
     />
 
     <GameMetadataDialog
-      :open="metadataOpen"
+      :open="!!metadataTarget"
+      :background="metadata.minimized || editOpen || detailsOpen || recordOpen"
+      :session="metadata"
       :read-only="readOnly"
-      :game="dialogGame"
-      :applying="busy === 'metadata'"
-      :apply-error="store.readOnlyReason || metadataError"
-      @close="closeMetadataDialog"
-      @apply="applyMetadata"
-      @search="metadataError = ''"
-    />
-
-    <GameMetadataDialog
-      :open="!!importChoiceGame && !metadataOpen && !editOpen && !detailsOpen && !recordOpen"
-      :read-only="readOnly"
-      :game="importChoiceGame"
-      :applying="importChoice?.status === 'applying'"
-      :apply-error="store.readOnlyReason || importChoice?.error || ''"
-      import-mode
-      :import-progress="importQueueProgress"
+      :game="metadataTarget"
+      :game-revision="metadataTarget ? store.snapshot.gameRevisions[metadataTarget.id] : 0"
+      :applying="metadataApplying"
+      :apply-error="metadataApplyError"
+      :import-mode="!!importChoice"
+      :import-progress="importChoice ? importQueueProgress : ''"
       :initial-query="importChoice?.query"
       :initial-candidates="importChoice?.candidates"
       :initial-warnings="importChoice?.warnings"
-      @close="store.skipImportMetadata()"
-      @apply="applyImportMetadata"
-      @search="clearImportMetadataError"
+      @close="closeMetadataDialog"
+      @minimize="metadata.minimized = true"
+      @apply="applyMetadata"
+      @search="beginMetadataSearch"
     />
 
     <GameRecordDialog
@@ -246,7 +247,7 @@ import GameStage from './games/GameStage.vue'
 import GameToolbar from './games/GameToolbar.vue'
 import '../styles/games.css'
 
-type BusyAction = '' | 'refresh' | 'files' | 'folder' | 'export' | 'restore' | 'demo' | 'edit' | 'remove' | 'metadata' | 'record' | 'delete-record'
+type BusyAction = '' | 'refresh' | 'files' | 'folder' | 'export' | 'restore' | 'demo' | 'edit' | 'remove' | 'record' | 'delete-record'
 type DemoCapableStore = { loadDemo?: () => void | Promise<void> }
 
 const store = useGameStore()
@@ -264,8 +265,7 @@ const revealBusyId = ref('')
 const editOpen = ref(false)
 const detailsOpen = ref(false)
 const editError = ref('')
-const metadataOpen = ref(false)
-const metadataError = ref('')
+const metadata = store.metadataDialog
 const recordOpen = ref(false)
 const recordError = ref('')
 const recordGameId = ref('')
@@ -276,13 +276,19 @@ let mounted = true
 const canLoadDemo = !isTauri() && typeof (store as typeof store & DemoCapableStore).loadDemo === 'function'
 const readOnly = computed(() => !!store.readOnlyReason)
 const libraryActionsBlocked = computed(() => initializing.value || readOnly.value || !!busy.value || !!store.importMetadataJob)
+const importBlocked = computed(() => libraryActionsBlocked.value || !!metadata.manualGameId)
 const metadataBlocked = computed(() => store.readOnlyReason || (store.importMetadataJob
   ? '请等待批量资料匹配完成，再重新匹配。'
-  : busy.value ? '请等待当前操作完成。' : ''))
+  : metadata.manualGameId ? '已有匹配任务，请在游戏库中查看匹配进度。' : busy.value ? '请等待当前操作完成。' : ''))
 const selectedGame = computed(() => store.selectedGame ?? null)
 const dialogGame = computed(() => selectedGameId.value ? store.games.find(game => game.id === selectedGameId.value) ?? null : selectedGame.value)
 const importChoice = computed(() => store.importMetadataJob?.needsChoice ? store.importMetadataJob : null)
-const importChoiceGame = computed(() => store.games.find(game => game.id === importChoice.value?.gameId) ?? null)
+const metadataTarget = computed(() => {
+  const id = importChoice.value?.gameId || metadata.manualGameId
+  return id ? store.games.find(game => game.id === id) ?? null : null
+})
+const metadataApplying = computed(() => metadata.applying || importChoice.value?.status === 'applying')
+const metadataApplyError = computed(() => store.readOnlyReason || importChoice.value?.error || metadata.applyError)
 const importQueueProgress = computed(() => {
   const summary = store.importMetadataSummary
   return summary ? `资料匹配 ${summary.matched + summary.skipped + 1} / ${summary.total} · 多条结果由你选择` : ''
@@ -310,8 +316,8 @@ const favoriteCount = computed(() => store.games.filter(game => game.favorite).l
 const finishedCount = computed(() => store.games.filter(game => game.status === 'finished').length)
 const playingCount = computed(() => store.games.filter(game => game.status === 'playing').length)
 const importOptions = computed<DropdownOption[]>(() => [
-  { key: 'files', label: '导入可执行文件', disabled: libraryActionsBlocked.value },
-  { key: 'folder', label: '导入游戏文件夹', disabled: libraryActionsBlocked.value },
+  { key: 'files', label: '导入可执行文件', disabled: importBlocked.value },
+  { key: 'folder', label: '导入游戏文件夹', disabled: importBlocked.value },
 ])
 const backupOptions = computed<DropdownOption[]>(() => [
   { key: 'export', label: '导出游戏库备份', disabled: libraryActionsBlocked.value },
@@ -393,7 +399,7 @@ async function importFolder() {
 }
 
 async function importGames(kind: 'files' | 'folder') {
-  if (libraryActionsBlocked.value) return
+  if (importBlocked.value) return
   const before = store.games.length
   busy.value = kind
   try {
@@ -554,45 +560,44 @@ async function removeSelected() {
 
 function openMetadataDialog() {
   if (!dialogGame.value || metadataBlocked.value) return
-  selectedGameId.value = dialogGame.value.id
+  metadata.manualGameId = dialogGame.value.id
   detailsOpen.value = false
   editOpen.value = false
-  metadataError.value = ''
-  metadataOpen.value = true
+  metadata.applyError = ''
+  metadata.minimized = false
 }
 
 function closeMetadataDialog() {
-  if (busy.value === 'metadata') return
-  metadataOpen.value = false
-  metadataError.value = ''
+  if (metadataApplying.value) return
+  if (importChoice.value) store.skipImportMetadata()
+  store.resetMetadataDialog()
 }
 
-async function applyMetadata(candidate: MetadataCandidate) {
-  const id = selectedGameId.value
-  if (!id || busy.value) return
-  busy.value = 'metadata'
-  metadataError.value = ''
-  try {
-    await store.match(id, candidate)
-    metadataOpen.value = false
-    const warnings = store.games.find(game => game.id === id)?.metadataWarnings
-    if (warnings?.length) message.warning('资料已更新，部分图片或中文转换未完成，可在详情中查看')
-    else message.success('已更新名称、封面与中文资料')
-  } catch (cause) {
-    metadataError.value = errorText(cause)
-  } finally {
-    busy.value = ''
+function beginMetadataSearch(id: string) {
+  metadata.applyError = ''
+  store.beginMetadataSearch(id)
+}
+
+async function applyMetadata(candidate: MetadataCandidate, expectedRevision: number) {
+  const id = metadataTarget.value?.id
+  if (!id || metadataApplying.value || readOnly.value) return
+  if (importChoice.value) {
+    if (!await store.applyImportMetadata(candidate, expectedRevision)) return
+  } else {
+    const generation = metadata.generation
+    metadata.applying = true
+    metadata.applyError = ''
+    try {
+      await store.match(id, candidate, expectedRevision)
+      if (metadata.manualGameId !== id || metadata.generation !== generation) return
+    } catch (cause) {
+      if (metadata.generation === generation) metadata.applyError = errorText(cause)
+      return
+    } finally {
+      if (metadata.generation === generation) metadata.applying = false
+    }
+    store.resetMetadataDialog()
   }
-}
-
-function clearImportMetadataError() {
-  if (store.importMetadataJob) store.importMetadataJob.error = ''
-}
-
-async function applyImportMetadata(candidate: MetadataCandidate) {
-  const id = importChoice.value?.gameId
-  const ok = await store.applyImportMetadata(candidate)
-  if (!ok) return
   const warnings = store.games.find(game => game.id === id)?.metadataWarnings
   if (mounted) {
     if (warnings?.length) message.warning('资料已更新，部分图片或中文转换未完成，可在详情中查看')

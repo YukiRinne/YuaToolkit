@@ -1,10 +1,9 @@
-import { computed, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { defineStore } from 'pinia'
 import {
   addPlayRecord,
   applyGameMetadata,
   assertGamePatch,
-  assertLibrarySnapshot,
   cloneLibrarySnapshot,
   createDemoLibrary,
   deletePlayRecord,
@@ -33,10 +32,33 @@ import type {
 
 const EMPTY_LIBRARY: LibrarySnapshot = {
   version: 1,
+  revision: 0,
+  gameRevisions: {},
   games: [],
   sessions: [],
   activeGameIds: [],
   dataDir: ''
+}
+
+const STALE_METADATA = '游戏资料已发生变化，请重新搜索。'
+
+// Keep the draft alive while the user launches a different game or leaves the library.
+export interface MetadataDialogState {
+  manualGameId: string
+  gameId: string
+  expectedRevision: number
+  generation: number
+  minimized: boolean
+  applying: boolean
+  applyError: string
+  query: string
+  source: 'all' | 'bangumi' | 'vndb'
+  candidates: MetadataCandidate[]
+  selected: MetadataCandidate | null
+  searching: boolean
+  searched: boolean
+  error: string
+  warnings: string[]
 }
 
 function errorMessage(error: unknown): string {
@@ -60,12 +82,17 @@ export const useGameStore = defineStore('games', () => {
   const importMetadataJobs = ref<ImportMetadataJob[]>([])
   const importMetadataJob = computed(() => importMetadataJobs.value[0] ?? null)
   const importMetadataSummary = ref<{ total: number; matched: number; skipped: number; incomplete: number } | null>(null)
+  const metadataDialog = reactive<MetadataDialogState>({
+    manualGameId: '', gameId: '', expectedRevision: 0, generation: 0, minimized: false,
+    applying: false, applyError: '', query: '', source: 'all', candidates: [], selected: null,
+    searching: false, searched: false, error: '', warnings: []
+  })
 
   let refreshPromise: Promise<boolean> | null = null
   let refreshRequestId = 0
   let refreshGeneration = 0
-  let libraryRevision = 0
-  let mutationQueue: Promise<void> = Promise.resolve()
+  let writeQueue: Promise<void> = Promise.resolve()
+  const metadataRequests = new Map<string, symbol>()
 
   const games = computed(() => snapshot.value.games)
   const sessions = computed(() => snapshot.value.sessions)
@@ -117,67 +144,69 @@ export const useGameStore = defineStore('games', () => {
     if (readOnlyReason.value) throw new Error(readOnlyReason.value)
   }
 
-  function installSnapshot(value: LibrarySnapshot, invalidateRefresh = false): void {
-    assertLibrarySnapshot(value)
+  function resumeAfterRead(): void {
+    readError.value = ''
+    if (importMetadataJob.value?.status === 'queued') void processImportMetadata()
+  }
+
+  function installSnapshot(value: LibrarySnapshot): boolean {
+    // Every successful write returns the complete state at its commit. Only
+    // the highest revision can include all writes that have already arrived.
+    if (value.revision < snapshot.value.revision) return false
+    if (value.revision > 0 && value.revision === snapshot.value.revision) return true
     const clean = cloneLibrarySnapshot(value)
     snapshot.value = clean
-    readError.value = ''
-    if (invalidateRefresh) {
-      libraryRevision += 1
-      refreshGeneration += 1
-    }
-    if (
-      selectedId.value !== '' &&
-      !clean.games.some(game => game.id === selectedId.value)
-    ) {
-      selectedId.value = ''
-    }
+    refreshGeneration += 1
+    const exists = (id: string) => Number.isSafeInteger(clean.gameRevisions[id])
+    if (selectedId.value && !exists(selectedId.value)) selectedId.value = ''
+    if (metadataDialog.gameId && !exists(metadataDialog.gameId)) resetMetadataDialog()
     // An editor or a refresh can remove the target while the search is still in flight.
     if (importMetadataJobs.value.length) {
-      const known = new Set(clean.games.map(game => game.id))
-      const remaining = importMetadataJobs.value.filter(job => known.has(job.gameId))
+      const remaining = importMetadataJobs.value.filter(job => exists(job.gameId))
       const skipped = importMetadataJobs.value.length - remaining.length
       if (skipped) {
         importMetadataJobs.value = remaining
         if (importMetadataSummary.value) importMetadataSummary.value.skipped += skipped
       }
-      if (importMetadataJob.value?.status === 'queued') void processImportMetadata()
+      const job = importMetadataJob.value
+      if (job && job.status !== 'applying' && job.expectedRevision !== clean.gameRevisions[job.gameId]) {
+        requireNewSearch(job)
+      }
     }
+    resumeAfterRead()
+    return true
   }
 
   /** Accept a trusted snapshot from another successful library operation. */
   function ingest(value: LibrarySnapshot): void {
-    installSnapshot(value, true)
-    clearError()
+    if (installSnapshot(value)) {
+      resumeAfterRead()
+      clearError()
+    }
   }
 
-  /**
-   * Refresh is deduplicated, and a result is ignored if any mutation or direct
-   * ingest happened after this request started.
-   */
+  /** An unchanged poll carries no data. It can still recover from a read failure. */
   function refresh(): Promise<boolean> {
     if (refreshPromise) return refreshPromise
 
     const requestGeneration = refreshGeneration
-    const requestRevision = libraryRevision
+    const sinceRevision = snapshot.value.revision || undefined
     const requestId = ++refreshRequestId
     loading.value = true
 
     const request = (async (): Promise<boolean> => {
       try {
-        const next = await getGameLibrary()
-        const isCurrent =
-          requestGeneration === refreshGeneration &&
-          requestRevision === libraryRevision
-        if (isCurrent) {
-          installSnapshot(next)
-          clearError()
-        }
+        const next = await getGameLibrary(sinceRevision)
+        if (requestId !== refreshRequestId) return true
+        const superseded = requestGeneration !== refreshGeneration
+        if (superseded && (!next || next.revision <= snapshot.value.revision || !sinceRevision)) return true
+        if (next === null && !sinceRevision) throw new Error('首次读取游戏库没有返回完整资料。')
+        if (next && !installSnapshot(next)) throw new Error('游戏库修订号已回退，请重新打开游戏库。')
+        resumeAfterRead()
+        clearError()
         return true
       } catch (cause) {
-        const isCurrent =
-          requestGeneration === refreshGeneration &&
-          requestRevision === libraryRevision
+        const isCurrent = requestId === refreshRequestId && requestGeneration === refreshGeneration
         if (isCurrent) readError.value = errorMessage(cause) || '无法读取游戏库，请重试。'
         return false
       } finally {
@@ -194,7 +223,6 @@ export const useGameStore = defineStore('games', () => {
 
   /** Invalidate an in-flight poll, for example when the calendar view unmounts. */
   function cancelRefresh(): void {
-    refreshGeneration += 1
     refreshRequestId += 1
     refreshPromise = null
     loading.value = false
@@ -210,14 +238,13 @@ export const useGameStore = defineStore('games', () => {
     apply: (result: T) => void
   ): Promise<T> {
     requireWritableLibrary()
-    libraryRevision += 1
     refreshGeneration += 1
 
-    const operation = mutationQueue.then(() => {
+    const operation = writeQueue.then(() => {
       requireWritableLibrary()
       return action()
     })
-    mutationQueue = operation.then(
+    writeQueue = operation.then(
       () => undefined,
       () => undefined
     )
@@ -226,7 +253,6 @@ export const useGameStore = defineStore('games', () => {
       result => {
         try {
           apply(result)
-          libraryRevision += 1
           clearError()
           return result
         } catch (cause) {
@@ -257,7 +283,7 @@ export const useGameStore = defineStore('games', () => {
         () => importGames(paths, false),
         result => {
           applyMutationSnapshot(result.library)
-          if (result.addedIds[0]) selectedId.value = result.addedIds[0]
+          if (result.addedIds[0]) select(result.addedIds[0])
         }
       )
       enqueueImportMetadata(result.addedIds)
@@ -280,7 +306,7 @@ export const useGameStore = defineStore('games', () => {
         () => importGames([folder], true),
         result => {
           applyMutationSnapshot(result.library)
-          if (result.addedIds[0]) selectedId.value = result.addedIds[0]
+          if (result.addedIds[0]) select(result.addedIds[0])
         }
       )
       enqueueImportMetadata(result.addedIds)
@@ -309,12 +335,48 @@ export const useGameStore = defineStore('games', () => {
     )
   }
 
-  async function match(id: string, candidate: MetadataCandidate): Promise<void> {
+  function resetMetadataDialog(): void {
+    metadataDialog.manualGameId = ''
+    metadataDialog.gameId = ''
+    metadataDialog.generation += 1
+    metadataDialog.minimized = false
+    metadataDialog.applying = false
+    metadataDialog.applyError = ''
+    metadataDialog.searching = false
+    metadataDialog.selected = null
+    metadataDialog.candidates = []
+    metadataDialog.warnings = []
+  }
+
+  function beginMetadataSearch(id: string): void {
+    metadataRequests.delete(id)
+    const job = importMetadataJob.value
+    if (job?.gameId === id && job.status === 'choosing') {
+      job.expectedRevision = snapshot.value.gameRevisions[id]
+      job.error = ''
+    }
+  }
+
+  async function match(id: string, candidate: MetadataCandidate, expectedRevision: number): Promise<void> {
     if (typeof id !== 'string' || id.trim() === '') throw new Error('游戏 ID 不能为空')
-    await runMutation(
-      () => applyGameMetadata(id, candidate),
-      applyMutationSnapshot
-    )
+    requireWritableLibrary()
+    if (snapshot.value.gameRevisions[id] !== expectedRevision || !Number.isSafeInteger(expectedRevision)) {
+      throw new Error(STALE_METADATA)
+    }
+    // The backend performs network and translation work before the short
+    // commit. Neither that wait nor the response order should block launches.
+    const request = Symbol()
+    metadataRequests.set(id, request)
+    try {
+      const next = await applyGameMetadata(id, candidate, expectedRevision)
+      installSnapshot(next)
+      if (metadataRequests.get(id) !== request || !Number.isSafeInteger(next.gameRevisions[id]) ||
+          snapshot.value.gameRevisions[id] !== next.gameRevisions[id]) {
+        throw new Error(STALE_METADATA)
+      }
+    } finally {
+      if (metadataRequests.get(id) === request) metadataRequests.delete(id)
+    }
   }
 
   function enqueueImportMetadata(ids: string[]): void {
@@ -328,11 +390,20 @@ export const useGameStore = defineStore('games', () => {
       if (!game || known.has(id)) continue
       known.add(id)
       importMetadataJobs.value.push({
-        gameId: id, query: game.title, candidates: [], warnings: [], status: 'queued', needsChoice: false, error: ''
+        gameId: id, expectedRevision: snapshot.value.gameRevisions[id], query: game.title,
+        candidates: [], warnings: [], status: 'queued', needsChoice: false, error: ''
       })
       importMetadataSummary.value!.total += 1
     }
     void processImportMetadata()
+  }
+
+  function requireNewSearch(job: ImportMetadataJob): void {
+    job.status = 'choosing'
+    job.needsChoice = true
+    job.candidates = []
+    job.warnings = []
+    job.error = STALE_METADATA
   }
 
   function finishImportMetadata(job: ImportMetadataJob, matched: boolean): void {
@@ -354,10 +425,15 @@ export const useGameStore = defineStore('games', () => {
       // Claim the current job synchronously. Removing it lets the next one start
       // immediately, even when the previous network request has not settled.
       const job = importMetadataJob.value
+      if (job.expectedRevision !== snapshot.value.gameRevisions[job.gameId]) {
+        requireNewSearch(job)
+        return
+      }
+      beginMetadataSearch(job.gameId)
       job.status = 'searching'
       try {
         const result = await searchImportGameMetadata(job.gameId)
-        if (importMetadataJob.value !== job) return
+        if (importMetadataJob.value !== job || job.status !== 'searching') return
         job.query = result.query || job.query
         job.candidates = result.candidates
         job.warnings = result.warnings
@@ -369,35 +445,41 @@ export const useGameStore = defineStore('games', () => {
           return
         }
         job.status = 'applying'
-        await match(job.gameId, result.candidates[0])
+        await match(job.gameId, result.candidates[0], job.expectedRevision)
         finishImportMetadata(job, true)
       } catch (cause) {
-        if (importMetadataJob.value !== job) return
+        if (importMetadataJob.value !== job || job.needsChoice) return
+        if (job.expectedRevision !== snapshot.value.gameRevisions[job.gameId]) {
+          requireNewSearch(job)
+          return
+        }
         job.status = 'choosing'
         job.needsChoice = true
         job.error = errorMessage(cause) === readOnlyReason.value ? '' : errorMessage(cause)
-        clearError()
         return
       }
     }
   }
 
-  async function applyImportMetadata(candidate: MetadataCandidate): Promise<boolean> {
+  async function applyImportMetadata(candidate: MetadataCandidate, expectedRevision?: number): Promise<boolean> {
     const job = importMetadataJobs.value[0]
     if (!job || job.status !== 'choosing' || readOnlyReason.value) return false
     job.status = 'applying'
     job.error = ''
     try {
-      await match(job.gameId, candidate)
+      await match(job.gameId, candidate, expectedRevision ?? job.expectedRevision)
       if (importMetadataJob.value !== job) return false
       finishImportMetadata(job, true)
       void processImportMetadata()
       return true
     } catch (cause) {
       if (importMetadataJob.value !== job) return false
+      if ((expectedRevision ?? job.expectedRevision) !== snapshot.value.gameRevisions[job.gameId]) {
+        requireNewSearch(job)
+        return false
+      }
       job.status = 'choosing'
       job.error = errorMessage(cause) === readOnlyReason.value ? '' : errorMessage(cause)
-      clearError()
       return false
     }
   }
@@ -447,11 +529,11 @@ export const useGameStore = defineStore('games', () => {
     if (typeof gameId !== 'string' || gameId.trim() === '') {
       throw new Error('游戏 ID 不能为空')
     }
-    if (!Number.isFinite(startedAt) || !Number.isInteger(startedAt) || startedAt < 0) {
+    if (!Number.isSafeInteger(startedAt) || startedAt < 0) {
       throw new Error('开始时间必须是 Unix 毫秒时间戳')
     }
-    if (!Number.isFinite(durationSeconds) || durationSeconds < 0) {
-      throw new Error('游玩时长必须是非负数')
+    if (!Number.isSafeInteger(durationSeconds) || durationSeconds <= 0) {
+      throw new Error('游玩时长必须是正整数秒数')
     }
     await runMutation(
       () => addPlayRecord(gameId, startedAt, durationSeconds),
@@ -485,7 +567,12 @@ export const useGameStore = defineStore('games', () => {
     const restored = await runMutation(
       importGameLibrary,
       next => {
-        if (next !== null) applyMutationSnapshot(next)
+        if (next === null) return
+        metadataRequests.clear()
+        resetMetadataDialog()
+        importMetadataJobs.value = []
+        importMetadataSummary.value = null
+        applyMutationSnapshot(next)
       }
     )
     return restored !== null
@@ -497,9 +584,10 @@ export const useGameStore = defineStore('games', () => {
       if (isTauri()) throw new Error('演示游戏库仅用于浏览器预览')
       requireWritableLibrary()
       const demo = createDemoLibrary()
-      if (!saveBrowserLibrary(demo)) throw new Error('浏览器游戏库保存失败。')
-      ingest(demo)
-      selectedId.value = demo.games[0]?.id ?? ''
+      if (!saveBrowserLibrary(demo, snapshot.value.revision)) throw new Error('浏览器游戏库保存失败。')
+      const saved = await getGameLibrary()
+      ingest(saved)
+      select(saved.games[0]?.id ?? '')
     } catch (cause) {
       setError(cause)
       throw cause
@@ -528,6 +616,8 @@ export const useGameStore = defineStore('games', () => {
     importMetadataJobs,
     importMetadataJob,
     importMetadataSummary,
+    metadataDialog,
+    resetMetadataDialog,
     refresh,
     cancelRefresh,
     ingest,
@@ -536,6 +626,7 @@ export const useGameStore = defineStore('games', () => {
     importFolder,
     patch,
     remove,
+    beginMetadataSearch,
     match,
     applyImportMetadata,
     skipImportMetadata,

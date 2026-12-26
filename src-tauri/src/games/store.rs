@@ -1,3 +1,6 @@
+mod writer_lock;
+
+use super::heartbeat;
 use super::model::{
     new_id, unix_ms, Game, LibrarySnapshot, PersistedLibrary, PlaySession, PlaySessionKind,
     LIBRARY_VERSION, MAX_LIBRARY_JSON_BYTES, SNAPSHOT_VERSION,
@@ -8,15 +11,23 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+use writer_lock::{LockError, WriterLock, LOCK_FILE};
 
 const LIBRARY_FILE: &str = "game-library.json";
 const BACKUP_FILE: &str = "game-library.json.bak";
+pub(super) const RESERVED_FILES: &[&str] = &[
+    LIBRARY_FILE,
+    BACKUP_FILE,
+    LOCK_FILE,
+    heartbeat::FILE_NAME,
+    "translation-cache.zh-CN.json",
+];
 
 #[derive(Debug)]
 enum Access {
     Writable,
     ReadOnly(String),
-    Unavailable(String),
+    Unavailable { error: String, first_start: bool },
 }
 
 #[derive(Debug)]
@@ -26,57 +37,101 @@ pub(crate) struct GameStore {
     store_path: PathBuf,
     backup_path: PathBuf,
     access: Access,
+    _writer_lock: Option<WriterLock>,
     pub(crate) library: PersistedLibrary,
 }
 
 impl GameStore {
-    // Access errors must not make an existing library look like a first run.
-    pub(crate) fn has_library(data_dir: &Path) -> bool {
-        [LIBRARY_FILE, BACKUP_FILE].iter().any(|name| {
-            !matches!(fs::symlink_metadata(data_dir.join(name)), Err(error)
-                if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory))
-        })
+    pub(crate) fn open_candidates(candidates: Vec<PathBuf>) -> Result<Self, String> {
+        // Prefer an existing library over creating a fresh one. The first app
+        // may still be between locking the directory and writing its first JSON.
+        let selected = candidates
+            .iter()
+            .position(|dir| Self::has_library(dir) || WriterLock::in_use(dir));
+        let mut failures = Vec::new();
+        for (index, directory) in candidates.into_iter().enumerate() {
+            if selected.is_some_and(|preferred| preferred != index) {
+                continue;
+            }
+            let result = match WriterLock::acquire(&directory) {
+                Ok(lock) => Self::open_locked(directory.clone(), lock),
+                Err(LockError::Busy(error)) => {
+                    let first_start = !Self::has_library(&directory);
+                    return Ok(Self::unavailable(directory, error, first_start));
+                }
+                Err(LockError::Io(error)) => Err(error),
+            };
+            match result {
+                Ok(store) => return Ok(store),
+                Err(error) if selected.is_some() || Self::has_library(&directory) => {
+                    return Ok(Self::unavailable(directory, error, false));
+                }
+                Err(error) => failures.push(error),
+            }
+        }
+        Err(format!("没有可写的游戏数据目录: {}", failures.join("；")))
     }
 
-    pub(crate) fn unavailable(data_dir: PathBuf, error: String) -> Self {
+    // Access errors must not make an existing library look like a first run.
+    fn has_library(data_dir: &Path) -> bool {
+        [LIBRARY_FILE, BACKUP_FILE, heartbeat::FILE_NAME]
+            .iter()
+            .any(|name| {
+                !matches!(fs::symlink_metadata(data_dir.join(name)), Err(error)
+                if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory))
+            })
+    }
+
+    fn unavailable(data_dir: PathBuf, error: String, first_start: bool) -> Self {
         Self {
             managed_art_dir: data_dir.join("game-art"),
             store_path: data_dir.join(LIBRARY_FILE),
             backup_path: data_dir.join(BACKUP_FILE),
             data_dir,
-            access: Access::Unavailable(error),
+            access: Access::Unavailable { error, first_start },
+            _writer_lock: None,
             library: PersistedLibrary::default(),
         }
     }
 
     pub(crate) fn open(data_dir: PathBuf) -> Result<Self, String> {
+        let lock = WriterLock::acquire(&data_dir).map_err(LockError::message)?;
+        Self::open_locked(data_dir, lock)
+    }
+
+    fn open_locked(data_dir: PathBuf, lock: WriterLock) -> Result<Self, String> {
         let store_path = data_dir.join(LIBRARY_FILE);
         let backup_path = data_dir.join(BACKUP_FILE);
         let (mut library, rebuild, damaged) = match load_library(&store_path)? {
             Loaded::Library(library) => (library, false, None),
-            primary => match load_library(&backup_path)? {
-                Loaded::Library(library) => {
-                    let damaged = match primary {
-                        Loaded::Corrupt { bytes, .. } => Some(bytes),
-                        _ => None,
-                    };
-                    (library, true, damaged)
+            primary => {
+                match load_library(&backup_path)? {
+                    Loaded::Library(library) => {
+                        let damaged = match primary {
+                            Loaded::Corrupt { bytes, .. } => Some(bytes),
+                            _ => None,
+                        };
+                        (library, true, damaged)
+                    }
+                    Loaded::Missing if matches!(primary, Loaded::Missing) => {
+                        if Self::has_library(&data_dir) {
+                            return Err("仅找到游戏心跳记录，请先检查并恢复游戏库主文件和备份。已保留原文件。".to_string());
+                        }
+                        (PersistedLibrary::default(), true, None)
+                    }
+                    backup => {
+                        return Err(format!(
+                            "游戏库无法读取，已保留原文件。主库{}，备份{}",
+                            primary.problem(),
+                            backup.problem()
+                        ));
+                    }
                 }
-                Loaded::Missing if matches!(primary, Loaded::Missing) => {
-                    (PersistedLibrary::default(), true, None)
-                }
-                backup => {
-                    return Err(format!(
-                        "游戏库无法读取，已保留原文件。主库{}，备份{}",
-                        primary.problem(),
-                        backup.problem()
-                    ));
-                }
-            },
+            }
         };
 
         let managed_art_dir = data_dir.join("game-art");
-        let access = if library.version != LIBRARY_VERSION {
+        let mut access = if library.version != LIBRARY_VERSION {
             Access::ReadOnly(format!(
                 "游戏库版本 {} 高于当前支持的版本 {}，已只读打开。请升级应用后再修改。",
                 library.version, LIBRARY_VERSION
@@ -88,19 +143,12 @@ impl GameStore {
             crate::ensure_writable_webview_dir(&managed_art_dir)?;
             Access::Writable
         };
-        // The read-only view freezes unfinished sessions at the last persisted
-        // time. It must not look like a game running under this process.
-        if matches!(access, Access::ReadOnly(_)) {
-            for session in library
-                .sessions
-                .iter()
-                .filter(|session| session.ended_at.is_none())
-            {
-                let recorded = session
-                    .started_at
-                    .saturating_add(session.duration_seconds.saturating_mul(1_000));
-                let heartbeat = library.heartbeats.entry(session.id.clone()).or_default();
-                *heartbeat = (*heartbeat).max(recorded);
+        // Merge only unfinished sessions, before a single recovery commit. A
+        // broken or future sidecar must not be replaced or silently discarded.
+        if library.version == LIBRARY_VERSION {
+            if let Err(error) = heartbeat::merge(&data_dir, &mut library) {
+                access =
+                    Access::ReadOnly(format!("{error}。游戏库只读，请检查心跳文件后重启应用。"));
             }
         }
         let recovered = recover_interrupted_sessions(&mut library, unix_ms());
@@ -112,6 +160,7 @@ impl GameStore {
             store_path,
             backup_path,
             access,
+            _writer_lock: Some(lock),
             library,
         };
         if rebuild && matches!(store.access, Access::Writable) {
@@ -128,6 +177,10 @@ impl GameStore {
             store.write_library(false)?;
         } else if recovered && matches!(store.access, Access::Writable) {
             store.save()?;
+        } else if matches!(store.access, Access::Writable) {
+            // The previous process may have stopped after a successful JSON
+            // commit but before deleting the now-obsolete sidecar.
+            store.cleanup_heartbeats();
         }
         Ok(store)
     }
@@ -135,7 +188,7 @@ impl GameStore {
     pub(crate) fn ensure_writable(&self) -> Result<(), String> {
         match &self.access {
             Access::Writable => check_version(self.library.version),
-            Access::ReadOnly(error) | Access::Unavailable(error) => Err(error.clone()),
+            Access::ReadOnly(error) | Access::Unavailable { error, .. } => Err(error.clone()),
         }
     }
 
@@ -158,12 +211,27 @@ impl GameStore {
             check_backup_rotation(&self.backup_path)?;
             write_bytes(&self.backup_path, &previous)?;
         }
-        write_bytes(&self.store_path, &bytes)
+        write_bytes(&self.store_path, &bytes)?;
+        self.cleanup_heartbeats();
+        Ok(())
+    }
+
+    pub(crate) fn heartbeat_session(&mut self, session_id: &str, now: u64) -> Result<(), String> {
+        self.ensure_writable()?;
+        heartbeat::record(&self.data_dir, &mut self.library, session_id, now)
+    }
+
+    fn cleanup_heartbeats(&self) {
+        // Cleanup happens after the commit. Returning Err would roll memory
+        // back while leaving the newly committed library on disk.
+        if let Err(error) = heartbeat::prune(&self.data_dir, &self.library) {
+            eprintln!("[YuaToolkit] 游戏库已保存，清理心跳记录失败: {error}");
+        }
     }
 
     pub(crate) fn snapshot(&mut self) -> Result<LibrarySnapshot, String> {
-        if let Access::Unavailable(error) = &self.access {
-            if !Self::has_library(&self.data_dir) {
+        if let Access::Unavailable { error, first_start } = &self.access {
+            if !first_start && !Self::has_library(&self.data_dir) {
                 return Err(error.clone());
             }
             *self = Self::open(self.data_dir.clone())?;
@@ -220,6 +288,8 @@ pub(crate) fn snapshot_from_library(
         .collect();
     LibrarySnapshot {
         version: SNAPSHOT_VERSION,
+        revision: 0,
+        game_revisions: BTreeMap::new(),
         read_only_reason: None,
         games: library.games.clone(),
         sessions: library.sessions.clone(),
@@ -305,6 +375,11 @@ pub(crate) fn recover_interrupted_sessions(library: &mut PersistedLibrary, now: 
                 .get(&session.id)
                 .copied()
                 .unwrap_or(session.started_at)
+                .max(
+                    session
+                        .started_at
+                        .saturating_add(session.duration_seconds.saturating_mul(1_000)),
+                )
                 .clamp(session.started_at, now.max(session.started_at));
             session.ended_at = Some(heartbeat);
             session.duration_seconds = duration_seconds(session.started_at, heartbeat);
@@ -532,7 +607,7 @@ pub(crate) fn atomic_write(
     destination: &Path,
     write: impl FnOnce(&mut File) -> Result<(), String>,
 ) -> Result<(), String> {
-    let temporary = destination.with_extension(format!("tmp-{}", new_id("file")));
+    let temporary = destination.with_file_name(new_id(".tmp-file"));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -551,22 +626,32 @@ pub(crate) fn atomic_write(
 }
 
 #[cfg(windows)]
-pub(crate) fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
+fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
-    let source_wide: Vec<u16> = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let destination_wide: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    fn move_path(path: &Path) -> Result<Vec<u16>, String> {
+        // Rust file I/O supports deep paths automatically. MoveFileExW needs
+        // the extended form too, including when the target doesn't exist yet.
+        let extended;
+        let path = if !path.is_absolute() || path.as_os_str().len() >= 260 {
+            let absolute =
+                std::path::absolute(path).map_err(|e| format!("解析替换路径失败: {e}"))?;
+            let parent = absolute.parent().ok_or("替换路径缺少父目录")?;
+            extended = fs::canonicalize(parent)
+                .map_err(|e| format!("解析替换目录 {} 失败: {e}", parent.display()))?
+                .join(absolute.file_name().ok_or("替换路径缺少文件名")?);
+            extended.as_path()
+        } else {
+            path
+        };
+        Ok(path.as_os_str().encode_wide().chain([0]).collect())
+    }
+
+    let source_wide = move_path(source)?;
+    let destination_wide = move_path(destination)?;
     let result = unsafe {
         MoveFileExW(
             source_wide.as_ptr(),
@@ -575,20 +660,20 @@ pub(crate) fn replace_file(source: &Path, destination: &Path) -> Result<(), Stri
         )
     };
     if result == 0 {
-        let error = std::io::Error::last_os_error();
-        let _ = fs::remove_file(source);
-        Err(format!("替换游戏库文件失败: {error}"))
+        Err(format!(
+            "替换文件 {} 失败: {}",
+            destination.display(),
+            std::io::Error::last_os_error()
+        ))
     } else {
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-pub(crate) fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::rename(source, destination).map_err(|error| {
-        let _ = fs::remove_file(source);
-        format!("替换游戏库文件失败: {error}")
-    })
+fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::rename(source, destination)
+        .map_err(|error| format!("替换文件 {} 失败: {error}", destination.display()))
 }
 
 #[cfg(test)]
@@ -605,6 +690,137 @@ mod tests {
         );
         game.id = id.to_string();
         game
+    }
+
+    #[test]
+    fn two_handles_cannot_lose_an_edit_and_refresh_reopens_the_same_directory() {
+        let temp = TestDir::new("lock-two-handles");
+        let data = temp.path().join("data");
+        let fallback = temp.path().join("unused");
+        let mut writer = GameStore::open(data.clone()).unwrap();
+        writer
+            .library
+            .games
+            .push(game("g", "Before", &temp.path().join("game.exe")));
+        writer.save().unwrap();
+        assert!(GameStore::open(data.join("."))
+            .unwrap_err()
+            .contains("另一个实例"));
+        let mut waiting = GameStore::open_candidates(vec![data.clone(), fallback.clone()]).unwrap();
+        assert!(waiting.snapshot().unwrap_err().contains("另一个实例"));
+        assert!(waiting
+            .transaction::<()>(|_| panic!("second writer ran"))
+            .is_err());
+        writer
+            .transaction(|library| {
+                library.games[0].favorite = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(waiting.snapshot().is_err());
+        drop(writer);
+        assert!(waiting.snapshot().unwrap().games[0].favorite);
+        waiting
+            .transaction(|library| {
+                library.games[0].title = "After".into();
+                Ok(())
+            })
+            .unwrap();
+        drop(waiting);
+        let reopened = GameStore::open(data).unwrap();
+        assert!(reopened.library.games[0].favorite);
+        assert_eq!(reopened.library.games[0].title, "After");
+        assert!(!fallback.exists());
+    }
+
+    #[test]
+    fn first_start_contention_never_creates_a_fallback_or_loses_the_original_location() {
+        let temp = TestDir::new("lock-first-start");
+        let data = temp.path().join("first");
+        let fallback = temp.path().join("fallback");
+        let owner = WriterLock::acquire(&data).unwrap();
+        let mut waiting = GameStore::open_candidates(vec![data.clone(), fallback.clone()]).unwrap();
+        assert_eq!(waiting.data_dir, data);
+        assert!(waiting.snapshot().unwrap_err().contains("另一个实例"));
+        assert!(!data.join(LIBRARY_FILE).exists());
+        assert!(!fallback.exists());
+        drop(owner);
+        assert!(waiting.snapshot().unwrap().games.is_empty());
+        waiting.ensure_writable().unwrap();
+        assert!(data.join(LIBRARY_FILE).exists());
+        assert!(!fallback.exists());
+    }
+
+    #[test]
+    fn cross_process_lock_releases_on_abrupt_exit_and_recovers_the_last_checkpoint() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        const CHILD: &str = "YUA_TOOLKIT_TEST_LIBRARY_LOCK_OWNER";
+        if std::env::var_os(CHILD).is_some() {
+            let root = std::env::current_dir().unwrap();
+            let test_root =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("target/yua-toolkit-games-tests");
+            assert_eq!(
+                root.parent().unwrap().canonicalize().unwrap(),
+                test_root.canonicalize().unwrap()
+            );
+            let mut owner = GameStore::open(root.join("data")).unwrap();
+            owner
+                .library
+                .games
+                .push(game("g", "Game", &root.join("game.exe")));
+            owner.library.sessions.push(PlaySession {
+                id: "session".into(),
+                game_id: "g".into(),
+                started_at: 1_000,
+                ended_at: None,
+                duration_seconds: 0,
+                kind: PlaySessionKind::Tracked,
+                interrupted: false,
+            });
+            owner.library.heartbeats.insert("session".into(), 1_000);
+            owner.save().unwrap();
+            owner.heartbeat_session("session", 24_000).unwrap();
+            fs::write(root.join("ready"), b"ready").unwrap();
+            let mut input = [0];
+            let _ = io::stdin().read(&mut input);
+            // Do not run GameStore/WriterLock destructors or close the session.
+            std::process::exit(73);
+        }
+
+        let temp = TestDir::new("lock-two-processes");
+        let data = temp.path().join("data");
+        let fallback = temp.path().join("unused");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "games::store::tests::cross_process_lock_releases_on_abrupt_exit_and_recovers_the_last_checkpoint"])
+            .env(CHILD, "1").current_dir(temp.path()).stdin(Stdio::piped()).stdout(Stdio::null())
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !temp.path().join("ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "lock owner exited before it was ready"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the lock owner"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut waiting = GameStore::open_candidates(vec![data.clone(), fallback.clone()]).unwrap();
+        assert!(waiting.snapshot().unwrap_err().contains("另一个实例"));
+        assert!(data.join(heartbeat::FILE_NAME).exists());
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(73));
+        let recovered = waiting.snapshot().unwrap();
+        assert!(recovered.sessions[0].interrupted);
+        assert_eq!(recovered.sessions[0].ended_at, Some(24_000));
+        assert_eq!(recovered.games[0].total_play_seconds, 23);
+        assert!(recovered.active_game_ids.is_empty());
+        assert!(!data.join(heartbeat::FILE_NAME).exists());
+        assert!(!fallback.exists());
     }
 
     #[test]
@@ -625,6 +841,7 @@ mod tests {
         });
         store.save().unwrap();
 
+        drop(store);
         let reopened = GameStore::open(temp.path().join("app-data")).unwrap();
         assert_eq!(reopened.library.games.len(), 1);
         assert_eq!(reopened.library.games[0].total_play_seconds, 60);
@@ -710,6 +927,22 @@ mod tests {
         assert!(json.contains("\"onhold\""));
         assert!(json.contains("\"original\""));
         assert!(json.contains("\"coverPath\""));
+    }
+
+    #[test]
+    fn atomic_write_can_create_and_replace_art_in_a_deep_staging_directory() {
+        let temp = TestDir::new("long-art-path");
+        let directory = temp
+            .path()
+            .join("profile".repeat(16))
+            .join("stage".repeat(20));
+        fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("game-cover-0123456789abcdef01234567.png");
+        for content in [b"first", b"again"] {
+            write_bytes(&destination, content).unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), content);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        }
     }
 
     #[test]

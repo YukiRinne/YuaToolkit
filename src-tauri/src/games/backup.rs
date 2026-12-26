@@ -3,7 +3,7 @@ use super::{
     model::{new_id, PersistedLibrary, MAX_LIBRARY_JSON_BYTES},
     store::{
         apply_aggregates, atomic_write, encode_library, encode_manifest, validate_library,
-        GameStore,
+        GameStore, RESERVED_FILES,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -90,100 +90,125 @@ impl Drop for PreparedRestore {
     }
 }
 
-pub(crate) fn export_backup(store: &GameStore, destination: &Path) -> Result<(), String> {
-    store.ensure_writable()?;
-    if store
-        .library
-        .sessions
-        .iter()
-        .any(|session| session.ended_at.is_none())
-    {
-        return Err("有游戏会话正在进行，结束游玩后才能导出备份".to_string());
-    }
-    validate_library(&store.library)?;
-    let destination_key = backup_path_key(destination)?;
-    if destination_key.starts_with(backup_path_key(&store.managed_art_dir)?)
-        || destination_key == backup_path_key(&store.data_dir.join("game-library.json"))?
-        || destination_key == backup_path_key(&store.data_dir.join("game-library.json.bak"))?
-    {
-        return Err("备份文件不能覆盖游戏库数据文件或受管理的图片缓存".to_string());
+pub(super) struct ExportPlan {
+    data_dir: PathBuf,
+    managed_art_dir: PathBuf,
+    library: PersistedLibrary,
+}
+
+impl ExportPlan {
+    // Copy one committed view on the writer queue. Managed images have immutable
+    // names, so checking and compressing the referenced files can run off-queue.
+    pub(super) fn capture(store: &GameStore) -> Result<Self, String> {
+        store.ensure_writable()?;
+        if store
+            .library
+            .sessions
+            .iter()
+            .any(|session| session.ended_at.is_none())
+        {
+            return Err("有游戏会话正在进行，结束游玩后才能导出备份".to_string());
+        }
+        Ok(Self {
+            data_dir: store.data_dir.clone(),
+            managed_art_dir: store.managed_art_dir.clone(),
+            library: store.library.clone(),
+        })
     }
 
-    let mut library = store.library.clone();
-    library.heartbeats.clear();
-    let mut art_files = Vec::new();
-    for game in &mut library.games {
-        game.cover_path = backup_art_path(&store.managed_art_dir, &game.cover_path)?;
-        game.background_path = backup_art_path(&store.managed_art_dir, &game.background_path)?;
-        for reference in [&game.cover_path, &game.background_path] {
-            let name = game_art_reference(reference)?;
-            if !name.is_empty() {
-                art_files.push(name.to_string());
+    pub(super) fn write(self, destination: &Path) -> Result<(), String> {
+        validate_library(&self.library)?;
+        let destination_key = backup_path_key(destination)?;
+        if destination_key.starts_with(backup_path_key(&self.managed_art_dir)?) {
+            return Err("备份文件不能覆盖游戏库数据文件或受管理的图片缓存".to_string());
+        }
+        for name in RESERVED_FILES {
+            if destination_key == backup_path_key(&self.data_dir.join(name))? {
+                return Err(format!("备份文件不能覆盖游戏库数据文件 {name}"));
             }
         }
-    }
-    art_files.sort();
-    art_files.dedup();
-    validate_art_files(&art_files)?;
 
-    let mut manifest = BackupManifest {
-        format: "yua-toolkit-game-library".to_string(),
-        version: BACKUP_VERSION,
-        library,
-        art_files,
-    };
-    let manifest_bytes = encode_manifest(&manifest)?;
-    // A compact manifest may fit even when the expanded absolute paths do not.
-    validate_restored_size(&mut manifest.library, &store.managed_art_dir)?;
-    atomic_write(destination, |archive_file| {
-        let mut archive = ZipWriter::new(archive_file);
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o600);
-        archive
-            .start_file("library.json", options)
-            .map_err(|error| format!("创建备份清单失败: {error}"))?;
-        archive
-            .write_all(&manifest_bytes)
-            .map_err(|error| format!("写入备份清单失败: {error}"))?;
-
-        let mut total = manifest_bytes.len() as u64;
-        for name in &manifest.art_files {
-            let source = store.managed_art_dir.join(name);
-            let mut file = File::open(&source)
-                .map_err(|error| format!("打开待备份图片 {} 失败: {error}", source.display()))?;
-            let size = file
-                .metadata()
-                .map_err(|error| {
-                    format!("读取待备份图片 {} 的信息失败: {error}", source.display())
-                })?
-                .len();
-            if size == 0 || size > MAX_BACKUP_IMAGE_BYTES {
-                return Err(format!("待备份图片大小无效: {name}"));
+        let mut library = self.library;
+        let mut art_files = Vec::new();
+        for game in &mut library.games {
+            game.cover_path = backup_art_path(&self.managed_art_dir, &game.cover_path)?;
+            game.background_path = backup_art_path(&self.managed_art_dir, &game.background_path)?;
+            for reference in [&game.cover_path, &game.background_path] {
+                let name = game_art_reference(reference)?;
+                if !name.is_empty() {
+                    art_files.push(name.to_string());
+                }
             }
-            total = checked_total(total, size)?;
-            let mut header = [0u8; 16];
-            let prefix = &mut header[..size.min(16) as usize];
-            file.read_exact(prefix)
-                .map_err(|error| format!("读取图片 {name} 失败: {error}"))?;
-            if sniff_image_extension(prefix).is_none() {
-                return Err(format!("待备份图片格式无效: {name}"));
+        }
+        art_files.sort();
+        art_files.dedup();
+        validate_art_files(&art_files)?;
+
+        let mut manifest = BackupManifest {
+            format: "yua-toolkit-game-library".to_string(),
+            version: BACKUP_VERSION,
+            library,
+            art_files,
+        };
+        let manifest_bytes = encode_manifest(&manifest)?;
+        // A compact manifest may fit even when the expanded absolute paths do not.
+        validate_restored_size(&mut manifest.library, &self.managed_art_dir)?;
+        atomic_write(destination, |archive_file| {
+            let mut archive = ZipWriter::new(archive_file);
+            let options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o600);
+            archive
+                .start_file("library.json", options)
+                .map_err(|error| format!("创建备份清单失败: {error}"))?;
+            archive
+                .write_all(&manifest_bytes)
+                .map_err(|error| format!("写入备份清单失败: {error}"))?;
+
+            let mut total = manifest_bytes.len() as u64;
+            for name in &manifest.art_files {
+                let source = self.managed_art_dir.join(name);
+                let mut file = File::open(&source).map_err(|error| {
+                    format!("打开待备份图片 {} 失败: {error}", source.display())
+                })?;
+                let size = file
+                    .metadata()
+                    .map_err(|error| {
+                        format!("读取待备份图片 {} 的信息失败: {error}", source.display())
+                    })?
+                    .len();
+                if size == 0 || size > MAX_BACKUP_IMAGE_BYTES {
+                    return Err(format!("待备份图片大小无效: {name}"));
+                }
+                total = checked_total(total, size)?;
+                let mut header = [0u8; 16];
+                let prefix = &mut header[..size.min(16) as usize];
+                file.read_exact(prefix)
+                    .map_err(|error| format!("读取图片 {name} 失败: {error}"))?;
+                if sniff_image_extension(prefix).is_none() {
+                    return Err(format!("待备份图片格式无效: {name}"));
+                }
+                archive
+                    .start_file(format!("art/{name}"), options)
+                    .map_err(|error| format!("创建图片备份条目 {name} 失败: {error}"))?;
+                let mut source_bytes = (&prefix[..]).chain(file).take(size + 1);
+                let copied = io::copy(&mut source_bytes, &mut archive)
+                    .map_err(|error| format!("写入图片备份 {} 失败: {error}", source.display()))?;
+                if copied != size {
+                    return Err(format!("备份期间图片已变化，请重试: {name}"));
+                }
             }
             archive
-                .start_file(format!("art/{name}"), options)
-                .map_err(|error| format!("创建图片备份条目 {name} 失败: {error}"))?;
-            let mut source_bytes = (&prefix[..]).chain(file).take(size + 1);
-            let copied = io::copy(&mut source_bytes, &mut archive)
-                .map_err(|error| format!("写入图片备份 {} 失败: {error}", source.display()))?;
-            if copied != size {
-                return Err(format!("备份期间图片已变化，请重试: {name}"));
-            }
-        }
-        archive
-            .finish()
-            .map_err(|error| format!("完成备份文件失败: {error}"))?;
-        Ok(())
-    })
+                .finish()
+                .map_err(|error| format!("完成备份文件失败: {error}"))?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+fn export_backup(store: &GameStore, destination: &Path) -> Result<(), String> {
+    ExportPlan::capture(store)?.write(destination)
 }
 
 fn checked_total(total: u64, size: u64) -> Result<u64, String> {
@@ -405,7 +430,7 @@ pub(crate) fn commit_restore(
     Ok(())
 }
 
-fn install_art(
+pub(super) fn install_art(
     source: &Path,
     target: &Path,
     created: &mut Vec<PathBuf>,
@@ -644,6 +669,7 @@ mod tests {
         assert!(Path::new(committed_path).starts_with(&restored.managed_art_dir));
         assert!(!committed_path.contains(".restore-"));
         assert_eq!(fs::read(committed_path).unwrap(), JPEG);
+        drop(restored);
         let reopened = GameStore::open(second_data).unwrap();
         assert_eq!(
             fs::read(&reopened.library.games[0].cover_path).unwrap(),
@@ -668,6 +694,7 @@ mod tests {
         ));
         store.save().unwrap();
         assert!(prepare_restore(&bad_backup, temp.path()).is_err());
+        drop(store);
         let reopened = GameStore::open(temp.path().join("existing-data")).unwrap();
         assert_eq!(reopened.library.games[0].title, "Existing");
     }
@@ -725,6 +752,30 @@ mod tests {
     }
 
     #[test]
+    fn queued_export_captures_one_library_view_before_compression() {
+        let temp = TestDir::new("backup-export-plan");
+        let mut store = GameStore::open(temp.path().join("data")).unwrap();
+        store.library.games.push(Game::imported(
+            "Before".into(),
+            "game.exe".into(),
+            String::new(),
+        ));
+        store.save().unwrap();
+        let planned = ExportPlan::capture(&store).unwrap();
+        store
+            .transaction(|library| {
+                library.games[0].title = "After".into();
+                Ok(())
+            })
+            .unwrap();
+        let archive = temp.path().join("captured.yuagames");
+        planned.write(&archive).unwrap();
+        let restored = prepare_restore(&archive, temp.path()).unwrap();
+        assert_eq!(restored.library.games[0].title, "Before");
+        assert_eq!(store.library.games[0].title, "After");
+    }
+
+    #[test]
     fn export_protects_library_and_art_through_path_aliases() {
         let temp = TestDir::new("backup-protected-paths");
         let mut store = GameStore::open(temp.path().join("data")).unwrap();
@@ -735,12 +786,17 @@ mod tests {
         let mut targets = vec![
             store.data_dir.join("sub/../game-library.json"),
             store.data_dir.join("sub/../game-library.json.bak"),
+            store.data_dir.join("sub/../game-library.lock"),
+            store.data_dir.join("sub/../game-heartbeats.json"),
+            store.data_dir.join("sub/../translation-cache.zh-CN.json"),
             store.data_dir.join("sub/../game-art/backup.yuagames"),
         ];
         #[cfg(windows)]
         targets.extend([
             store.data_dir.join("GAME-LIBRARY.JSON"),
             store.data_dir.join("GAME-LIBRARY.JSON.BAK"),
+            store.data_dir.join("GAME-LIBRARY.LOCK"),
+            store.data_dir.join("GAME-HEARTBEATS.JSON"),
             store.data_dir.join("GAME-ART/backup.yuagames"),
         ]);
         for target in targets {

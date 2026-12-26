@@ -5,7 +5,7 @@
         <div>
           <h2 id="gl-calendar-title">游玩日历</h2>
         </div>
-        <button type="button" class="gl-secondary-button" @click="emit('add-record', selectedKey)">
+        <button type="button" class="gl-secondary-button" :disabled="readOnly" @click="emit('add-record', selectedKey)">
           <AppIcon name="plus" :size="15" />记录时长
         </button>
       </header>
@@ -84,7 +84,7 @@
                   class="gl-icon-button gl-session-delete"
                   :aria-label="`删除 ${gameTitle(session.gameId)} 的这条记录`"
                   :aria-busy="session.id === deletingSessionId"
-                  :disabled="!!deletingSessionId"
+                  :disabled="readOnly || !!deletingSessionId"
                   title="删除记录"
                   @click="emit('delete-record', session)"
                 >
@@ -99,7 +99,7 @@
             <span class="gl-empty-icon"><AppIcon name="calendar" :size="23" /></span>
             <strong>这一天还没有记录</strong>
             <p>补记一段游玩时间，日历会立即更新。</p>
-            <button type="button" class="gl-secondary-button" @click="emit('add-record', selectedKey)">补记时长</button>
+            <button type="button" class="gl-secondary-button" :disabled="readOnly" @click="emit('add-record', selectedKey)">补记时长</button>
           </div>
         </aside>
       </div>
@@ -117,6 +117,7 @@ const props = defineProps<{
   sessions: PlaySession[]
   games: Game[]
   deletingSessionId: string
+  readOnly: boolean
 }>()
 
 const emit = defineEmits<{

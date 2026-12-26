@@ -1,6 +1,6 @@
 use super::{
     art::{ArtManager, MAX_REMOTE_IMAGE_BYTES},
-    model::{GameTag, MetadataCandidate},
+    model::{GameTag, MetadataCandidate, MetadataSearchResult},
 };
 use reqwest::{
     blocking::{Client, Response},
@@ -15,7 +15,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_JSON_BYTES: usize = 3 * 1024 * 1024;
 const SEARCH_RESULTS: usize = 8;
-const USER_AGENT: &str = "YuaToolkit/0.2.0 (local desktop game library)";
+const USER_AGENT: &str = concat!(
+    "YuaToolkit/",
+    env!("CARGO_PKG_VERSION"),
+    " (local desktop game library)"
+);
 const VNDB_FIELDS: &str = "id,title,alttitle,aliases,titles.lang,titles.title,titles.latin,titles.main,description,released,developers.name,tags.name,tags.rating,tags.category,tags.spoiler,tags.lie,image.url,screenshots.url,rating";
 
 pub(crate) struct MetadataClient {
@@ -40,21 +44,15 @@ impl MetadataClient {
         Ok(Self { client })
     }
 
-    pub(crate) fn search(
-        &self,
-        query: &str,
-        source: &str,
-    ) -> Result<Vec<MetadataCandidate>, String> {
+    pub(crate) fn search(&self, query: &str, source: &str) -> Result<MetadataSearchResult, String> {
         let query = query.trim();
         if query.is_empty() {
             return Err("请输入要搜索的游戏名称".to_string());
         }
         match source {
-            "vndb" => self.search_vndb(query),
-            "bangumi" => self.search_bangumi(query),
+            "vndb" => collect_search_results(query, [("VNDB", self.search_vndb(query))]),
+            "bangumi" => collect_search_results(query, [("Bangumi", self.search_bangumi(query))]),
             "all" => {
-                let mut candidates = Vec::new();
-                let mut failures = Vec::new();
                 let (vndb, bangumi) = std::thread::scope(|scope| {
                     let vndb = scope.spawn(|| self.search_vndb(query));
                     let bangumi = self.search_bangumi(query);
@@ -64,58 +62,14 @@ impl MetadataClient {
                         bangumi,
                     )
                 });
-                match vndb {
-                    Ok(items) => candidates.extend(items),
-                    Err(error) => failures.push(format!("VNDB: {error}")),
-                }
-                match bangumi {
-                    Ok(items) => candidates.extend(items),
-                    Err(error) => failures.push(format!("Bangumi: {error}")),
-                }
-                if candidates.is_empty() && !failures.is_empty() {
-                    return Err(format!("元数据查询失败: {}", failures.join("；")));
-                }
-                if !failures.is_empty() {
-                    eprintln!("[YuaToolkit] 元数据部分来源不可用: {}", failures.join("；"));
-                }
-                Ok(candidates)
+                collect_search_results(query, [("VNDB", vndb), ("Bangumi", bangumi)])
             }
             other => Err(format!("不支持的元数据来源: {other}")),
         }
     }
 
-    pub(crate) fn search_import(
-        &self,
-        queries: &[String],
-    ) -> Result<Vec<MetadataCandidate>, String> {
-        let mut failures = Vec::new();
-        let mut succeeded = false;
-        for query in queries.iter().take(3) {
-            match self.search(query, "all") {
-                Ok(items) => {
-                    succeeded = true;
-                    let mut seen = HashSet::new();
-                    let mut items: Vec<_> = items
-                        .into_iter()
-                        .filter(|item| {
-                            !item.title.trim().is_empty()
-                                && seen.insert((item.source.clone(), item.source_id.clone()))
-                        })
-                        .collect();
-                    // A source popularity score is not a match score. Preserve all distinct results.
-                    items.sort_by_key(|item| if item.source == "bangumi" { 0 } else { 1 });
-                    if !items.is_empty() {
-                        return Ok(items);
-                    }
-                }
-                Err(error) => failures.push(error),
-            }
-        }
-        if succeeded || queries.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(failures.join("；"))
-        }
+    pub(crate) fn search_import(&self, queries: &[String]) -> Result<MetadataSearchResult, String> {
+        search_import_queries(queries, |query| self.search(query, "all"))
     }
 
     pub(crate) fn fetch_candidate(
@@ -123,11 +77,15 @@ impl MetadataClient {
         source: &str,
         source_id: &str,
     ) -> Result<MetadataCandidate, String> {
-        match source {
+        let candidate = match source {
             "vndb" => self.fetch_vndb(source_id),
             "bangumi" => self.fetch_bangumi(source_id),
             other => Err(format!("不支持的元数据来源: {other}")),
+        }?;
+        if candidate.source_id != source_id {
+            return Err("返回的资料 ID 与所选候选不符".into());
         }
+        Ok(candidate)
     }
 
     pub(crate) fn download_image(
@@ -178,11 +136,7 @@ impl MetadataClient {
     }
 
     fn fetch_vndb(&self, source_id: &str) -> Result<MetadataCandidate, String> {
-        if !source_id.starts_with('v')
-            || !source_id[1..]
-                .chars()
-                .all(|character| character.is_ascii_digit())
-        {
+        if !valid_source_id("vndb", source_id) {
             return Err(format!("无效的 VNDB ID: {source_id}"));
         }
         let body = json!({
@@ -240,6 +194,98 @@ impl MetadataClient {
             .map_err(|error| format!("{provider} 请求失败: {error}"))?;
         decode_json_response(response, provider)
     }
+}
+
+pub(crate) fn valid_source_id(source: &str, source_id: &str) -> bool {
+    let digits = match source {
+        "vndb" => source_id.strip_prefix('v'),
+        "bangumi" => Some(source_id),
+        _ => None,
+    };
+    digits.is_some_and(|id| {
+        id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|value| value > 0)
+    })
+}
+
+fn collect_search_results(
+    query: &str,
+    sources: impl IntoIterator<Item = (&'static str, Result<Vec<MetadataCandidate>, String>)>,
+) -> Result<MetadataSearchResult, String> {
+    let mut candidates = Vec::new();
+    let mut warnings = Vec::new();
+    let mut succeeded = false;
+    for (source, result) in sources {
+        match result {
+            Ok(mut items) => {
+                succeeded = true;
+                let total = items.len();
+                items.retain(|item| {
+                    valid_source_id(&item.source, &item.source_id)
+                        && !item.title.trim().is_empty()
+                        && item.tags.iter().all(|tag| !tag.name.trim().is_empty())
+                });
+                if items.len() < total {
+                    warnings.push(format!("{source} 返回了不完整的候选，已略过无效条目"));
+                }
+                candidates.extend(items);
+            }
+            Err(error) => warnings.push(format!("{source} 查询失败：{error}")),
+        }
+    }
+    if !succeeded {
+        return Err(warnings.join("；"));
+    }
+    Ok(MetadataSearchResult {
+        query: query.to_owned(),
+        candidates,
+        warnings,
+    })
+}
+
+fn search_import_queries(
+    queries: &[String],
+    mut search: impl FnMut(&str) -> Result<MetadataSearchResult, String>,
+) -> Result<MetadataSearchResult, String> {
+    let mut warnings = Vec::new();
+    let mut succeeded = false;
+    for query in queries.iter().take(3) {
+        match search(query) {
+            Ok(mut result) => {
+                succeeded = true;
+                // A later hit cannot rule out other matches lost to an earlier outage.
+                for warning in result.warnings {
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+                let mut seen = HashSet::new();
+                result
+                    .candidates
+                    .retain(|item| seen.insert((item.source.clone(), item.source_id.clone())));
+                if !result.candidates.is_empty() {
+                    // Popularity is not a match score. Keep all distinct candidates.
+                    result
+                        .candidates
+                        .sort_by_key(|item| item.source != "bangumi");
+                    result.warnings = warnings;
+                    return Ok(result);
+                }
+            }
+            Err(error) => {
+                if !warnings.contains(&error) {
+                    warnings.push(error);
+                }
+            }
+        }
+    }
+    if !succeeded && !queries.is_empty() {
+        return Err(warnings.join("；"));
+    }
+    Ok(MetadataSearchResult {
+        query: queries.first().cloned().unwrap_or_default(),
+        candidates: Vec::new(),
+        warnings,
+    })
 }
 
 fn decode_json_response<T: DeserializeOwned>(
@@ -475,7 +521,6 @@ fn truncate(value: &str, max_chars: usize) -> String {
 
 #[derive(Debug, Deserialize)]
 struct VndbResponse {
-    #[serde(default)]
     results: Vec<VndbVn>,
 }
 
@@ -539,7 +584,6 @@ struct VndbImage {
 
 #[derive(Debug, Default, Deserialize)]
 struct BangumiSearchResponse {
-    #[serde(default)]
     data: Vec<BangumiSubject>,
 }
 
@@ -599,6 +643,119 @@ struct BangumiRating {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hit(source: &str, id: &str) -> MetadataCandidate {
+        serde_json::from_value(json!({"source":source, "sourceId":id, "title":"Otherworld"}))
+            .unwrap()
+    }
+
+    #[test]
+    fn search_distinguishes_partial_empty_and_total_failure() {
+        for candidates in [vec![hit("vndb", "v1")], Vec::new()] {
+            let result = collect_search_results(
+                "Otherworld",
+                [
+                    ("VNDB", Ok(candidates.clone())),
+                    ("Bangumi", Err("HTTP 503".into())),
+                ],
+            )
+            .unwrap();
+            assert_eq!(result.candidates, candidates);
+            assert_eq!(result.warnings.len(), 1);
+            assert!(result.warnings[0].contains("Bangumi"));
+            let json = serde_json::to_value(&result).unwrap();
+            assert_eq!(json["query"], "Otherworld");
+            assert_eq!(json["warnings"].as_array().unwrap().len(), 1);
+        }
+        let complete = collect_search_results(
+            "Otherworld",
+            [("VNDB", Ok(Vec::new())), ("Bangumi", Ok(Vec::new()))],
+        )
+        .unwrap();
+        assert!(complete.candidates.is_empty());
+        assert_eq!(
+            serde_json::to_value(&complete).unwrap()["warnings"],
+            json!([])
+        );
+        let failure = collect_search_results(
+            "Otherworld",
+            [
+                ("VNDB", Err("offline".into())),
+                ("Bangumi", Err("HTTP 503".into())),
+            ],
+        )
+        .unwrap_err();
+        assert!(failure.contains("VNDB") && failure.contains("Bangumi"));
+    }
+
+    #[test]
+    fn invalid_provider_payload_cannot_make_a_single_hit_look_complete() {
+        assert!(!valid_source_id("vndb", "v"));
+        assert!(!valid_source_id("vndb", "21"));
+        assert!(!valid_source_id("bangumi", "+42"));
+        assert!(!valid_source_id("bangumi", "0"));
+        assert!(serde_json::from_value::<VndbResponse>(json!({"error":"oops"})).is_err());
+        assert!(serde_json::from_value::<BangumiSearchResponse>(json!({})).is_err());
+        let result = collect_search_results(
+            "Otherworld",
+            [(
+                "Bangumi",
+                Ok(vec![hit("bangumi", "7"), hit("bangumi", "0")]),
+            )],
+        )
+        .unwrap();
+        assert_eq!(result.candidates, vec![hit("bangumi", "7")]);
+        assert!(!result.warnings.is_empty());
+    }
+
+    #[test]
+    fn import_keeps_outages_across_fallback_queries_and_reports_the_matching_query() {
+        let queries = ["first".into(), "second".into(), "third".into()];
+        let hit = hit("vndb", "v1");
+        let result = search_import_queries(&queries, |query| match query {
+            "first" => Err("network failure".into()),
+            "second" => collect_search_results(
+                query,
+                [("VNDB", Ok(vec![])), ("Bangumi", Err("offline".into()))],
+            ),
+            "third" => collect_search_results(
+                query,
+                [
+                    ("VNDB", Ok(vec![hit.clone(), hit.clone()])),
+                    ("Bangumi", Ok(vec![])),
+                ],
+            ),
+            _ => unreachable!(),
+        })
+        .unwrap();
+        assert_eq!(result.query, "third");
+        assert_eq!(result.candidates, vec![hit]);
+        assert_eq!(result.warnings.len(), 2);
+        assert_eq!(
+            search_import_queries(&queries, |_| Err("offline".into())).unwrap_err(),
+            "offline"
+        );
+    }
+
+    #[test]
+    fn import_preserves_distinct_sources_and_stops_on_the_first_hit() {
+        let result = search_import_queries(&["first".into(), "second".into()], |query| {
+            assert_eq!(query, "first");
+            collect_search_results(
+                query,
+                [
+                    ("VNDB", Ok(vec![hit("vndb", "v1")])),
+                    ("Bangumi", Ok(vec![hit("bangumi", "1")])),
+                ],
+            )
+        })
+        .unwrap();
+        assert!(result.warnings.is_empty());
+        assert_eq!(
+            result.candidates,
+            vec![hit("bangumi", "1"), hit("vndb", "v1")]
+        );
+    }
 
     #[test]
     fn vndb_mapping_filters_spoilers_and_uses_screenshot_background() {

@@ -90,7 +90,7 @@ pub(crate) fn start_monitor(
         .name(format!("game-monitor-{game_id}"))
         .spawn(move || {
             let mut last_heartbeat = Instant::now();
-            loop {
+            let interrupted = loop {
                 thread::sleep(POLL_INTERVAL);
                 match child.is_running() {
                     Ok(true) => {
@@ -105,23 +105,16 @@ pub(crate) fn start_monitor(
                             last_heartbeat = Instant::now();
                         }
                     }
-                    Ok(false) => {
-                        let mut state = lock_backend(&backend);
-                        if let Err(error) = state.finish_session(&session_id, false) {
-                            eprintln!("[YuaToolkit] 完成游戏会话 {} 失败: {}", session_id, error);
-                        }
-                        state.active_processes.remove(&game_id);
-                        return;
-                    }
+                    Ok(false) => break false,
                     Err(error) => {
-                        let mut state = lock_backend(&backend);
                         eprintln!("[YuaToolkit] 跟踪游戏进程失败 {}: {}", game_id, error);
-                        let _ = state.finish_session(&session_id, true);
-                        state.active_processes.remove(&game_id);
-                        return;
+                        break true;
                     }
                 }
-            }
+            };
+            super::finish_monitored_session(&backend, &game_id, &session_id, interrupted, || {
+                thread::sleep(POLL_INTERVAL)
+            });
         })
         .map(|_| ())
         .unwrap_or_else(|error| {

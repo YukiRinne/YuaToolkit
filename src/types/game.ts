@@ -53,6 +53,7 @@ export interface LibrarySnapshot {
   sessions: PlaySession[]
   activeGameIds: string[]
   dataDir: string
+  readOnlyReason?: string
 }
 
 export interface MetadataCandidate {
@@ -71,15 +72,17 @@ export interface MetadataCandidate {
   aliases?: string[]
 }
 
-export interface ImportMetadataSearchResult {
+export interface MetadataSearchResult {
   query: string
   candidates: MetadataCandidate[]
+  warnings: string[]
 }
 
 export interface ImportMetadataJob {
   gameId: string
   query: string
   candidates: MetadataCandidate[]
+  warnings: string[]
   status: 'queued' | 'searching' | 'choosing' | 'applying'
   needsChoice: boolean
   error: string

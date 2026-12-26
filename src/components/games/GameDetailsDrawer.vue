@@ -29,7 +29,7 @@
       <section v-if="game.metadataWarnings?.length" class="gl-detail-section gl-metadata-warnings" aria-label="资料更新提示">
         <h3><AppIcon name="alert" :size="15" />资料更新提示</h3>
         <p v-for="warning in game.metadataWarnings" :key="warning">{{ warning }}</p>
-        <button type="button" class="gl-secondary-button gl-retry-metadata" @click="emit('metadata')">
+        <button type="button" class="gl-secondary-button gl-retry-metadata" :disabled="!!metadataBlocked" :title="metadataBlocked || undefined" @click="emit('metadata')">
           <AppIcon name="refresh" :size="14" />重新匹配资料
         </button>
       </section>
@@ -41,10 +41,10 @@
         <h3>图片与文件</h3>
         <GameArtwork v-if="game.backgroundPath" class="gl-detail-background" :path="game.backgroundPath" :title="game.title" kind="backdrop" decorative />
         <div class="gl-detail-actions">
-          <button type="button" class="gl-secondary-button" :disabled="!!imageBusy" @click="emit('image', 'cover')">
+          <button type="button" class="gl-secondary-button" :disabled="readOnly || !!imageBusy" @click="emit('image', 'cover')">
             <span v-if="imageBusy === 'cover'" class="gl-spinner gl-spinner--small"></span><AppIcon v-else name="image" :size="15" />更换封面
           </button>
-          <button type="button" class="gl-secondary-button" :disabled="!!imageBusy" @click="emit('image', 'background')">
+          <button type="button" class="gl-secondary-button" :disabled="readOnly || !!imageBusy" @click="emit('image', 'background')">
             <span v-if="imageBusy === 'background'" class="gl-spinner gl-spinner--small"></span><AppIcon v-else name="image" :size="15" />更换背景
           </button>
           <button type="button" class="gl-secondary-button" :disabled="revealBusy" @click="emit('reveal')">
@@ -52,10 +52,11 @@
           </button>
         </div>
       </section>
+      <p v-if="metadataBlocked" class="gl-footer-note" role="status">{{ metadataBlocked }}</p>
     </template>
     <template #footer>
-      <button type="button" class="gl-secondary-button" @click="emit('edit')">编辑详情</button>
-      <button type="button" class="gl-primary-button" @click="emit('metadata')"><AppIcon name="sparkles" :size="15" />匹配网络资料</button>
+      <button type="button" class="gl-secondary-button" :disabled="readOnly" @click="emit('edit')">编辑详情</button>
+      <button type="button" class="gl-primary-button" :disabled="!!metadataBlocked" :title="metadataBlocked || undefined" @click="emit('metadata')"><AppIcon name="sparkles" :size="15" />匹配网络资料</button>
     </template>
   </GameDialog>
 </template>
@@ -68,7 +69,14 @@ import AppIcon from '../AppIcon.vue'
 import GameArtwork from './GameArtwork.vue'
 import GameDialog from './GameDialog.vue'
 
-defineProps<{ open: boolean; game: Game | null; imageBusy: '' | 'cover' | 'background'; revealBusy: boolean }>()
+defineProps<{
+  open: boolean
+  game: Game | null
+  imageBusy: '' | 'cover' | 'background'
+  revealBusy: boolean
+  readOnly: boolean
+  metadataBlocked: string
+}>()
 const preferences = usePreferencesStore()
 const emit = defineEmits<{
   (event: 'close' | 'edit' | 'metadata' | 'reveal'): void

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { compileScript, parse } from 'vue/compiler-sfc'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tempDir = mkdtempSync(path.join(tmpdir(), 'yua-game-library-test-'))
@@ -38,7 +39,10 @@ function tauriStubPlugin() {
       build.onLoad({ filter: /.*/, namespace: 'game-tauri-stub' }, () => ({
         loader: 'js',
         contents: `
+          let response
+          export function setResponse(value) { response = value }
           export async function invoke(command) {
+            if (response !== undefined) return response
             throw new Error('unexpected Tauri invoke: ' + command)
           }
           export function convertFileSrc(value) {
@@ -118,13 +122,18 @@ function storeApiStubPlugin() {
           export function importGames() {
             return importSnapshot ? Promise.resolve({ library: clone(importSnapshot), addedIds: importSnapshot.games.map(game => game.id), skipped: 0 }) : unavailable('importGames')
           }
-          export function removeGame() { return unavailable('removeGame') }
+          export function removeGame(id) {
+            if (!importSnapshot) return unavailable('removeGame')
+            importSnapshot.games = importSnapshot.games.filter(game => game.id !== id)
+            return Promise.resolve(clone(importSnapshot))
+          }
           export function searchGameMetadata() { return unavailable('searchGameMetadata') }
           export function searchImportGameMetadata(id) {
             metadataCalls.push(id)
             const result = metadataResults[id]
             if (result instanceof Error) return Promise.reject(result)
-            return result ? Promise.resolve(clone(result)) : unavailable('searchImportGameMetadata')
+            if (result instanceof Promise) return result
+            return result ? Promise.resolve({ warnings: [], ...clone(result) }) : unavailable('searchImportGameMetadata')
           }
           export function applyGameMetadata(id, candidate) {
             matchCalls.push({ id, candidate: clone(candidate) })
@@ -742,4 +751,275 @@ test('translation or image warnings remain visible in the import summary after s
   assert.equal(store.importMetadataSummary.matched, 1)
   assert.equal(store.importMetadataJob, null)
   assert.ok(store.games[0].metadataWarnings[0].includes('额度'))
+})
+
+test('a partial search always asks for confirmation even when exactly one source returned a hit', async () => {
+  const { bundle, store } = await importStore('game-import-partial')
+  const candidate = metadataCandidate(8)
+  const warnings = ['Bangumi 请求失败']
+  bundle.apiTest.configureImport(snapshotWithGame('Local game'), {
+    'game-1': { query: 'Local game', candidates: [candidate], warnings }
+  })
+  await store.importFiles()
+  await settledImports()
+  assert.equal(store.games[0].title, 'Local game')
+  assert.equal(store.importMetadataJob.status, 'choosing')
+  assert.deepEqual(store.importMetadataJob.warnings, warnings)
+  assert.equal(bundle.apiTest.matchCalls().length, 0)
+  assert.equal(await store.applyImportMetadata(candidate), true)
+  assert.equal(store.games[0].title, candidate.title)
+})
+
+test('read failures and read-only snapshots block writes until a writable snapshot is loaded', async () => {
+  const { bundle, store } = await importStore('game-read-only')
+  const api = bundle.apiTest
+  const first = store.refresh()
+  api.rejectRefresh('无法读取游戏库')
+  assert.equal(await first, false)
+  assert.equal(store.readError, '无法读取游戏库')
+  await assert.rejects(store.loadDemo(), /无法读取游戏库/)
+  await assert.rejects(store.importFiles(), /无法读取游戏库/)
+  const second = store.refresh()
+  api.resolveRefresh({ ...snapshotWithGame('Future library'), readOnlyReason: '版本过高，只读' })
+  assert.equal(await second, true)
+  assert.equal(store.readError, '')
+  assert.equal(store.readOnlyReason, '版本过高，只读')
+  assert.equal(store.games[0].title, 'Future library')
+  for (const action of [
+    () => store.patch('game-1', { favorite: true }), () => store.remove('game-1'),
+    () => store.match('game-1', metadataCandidate(1)), () => store.launch('game-1'),
+    () => store.importFolder(), () => store.setImage('game-1', 'cover'),
+    () => store.addRecord('game-1', 1000, 10), () => store.deleteRecord('s'),
+    () => store.restoreBackup(), () => store.exportBackup()
+  ]) await assert.rejects(action(), /版本过高/)
+  assert.equal(api.updateCalls(), 0)
+  assert.equal(api.matchCalls().length, 0)
+  assert.equal(store.games[0].favorite, false)
+  const third = store.refresh()
+  api.resolveRefresh({ ...snapshotWithGame(), games: [] })
+  assert.equal(await third, true)
+  assert.equal(store.readOnlyReason, '')
+  assert.equal(store.error, '')
+  assert.equal(store.games.length, 0)
+  await store.loadDemo()
+  assert.equal(store.dataDir, 'browser-demo')
+})
+
+test('browser read, schema and quota failures leave the previous library untouched', async t => {
+  const api = await importBundle('game-storage-errors', {
+    entryPoints: [path.join(root, 'src', 'api', 'games.ts')], plugins: [tauriStubPlugin()]
+  })
+  const previous = globalThis.window
+  t.after(() => { globalThis.window = previous })
+  const old = snapshotWithGame('Local game')
+  const malformed = [
+    '{', JSON.stringify({ ...old, version: 2 }),
+    JSON.stringify({ ...old, sessions: [{ ...session('a', 0, 1), gameId: 'missing' }] }),
+    JSON.stringify({ ...old, sessions: [session('a', 2, 1)] }),
+    JSON.stringify({ ...old, sessions: [session('a', 0, null, { kind: 'manual' })] }),
+    JSON.stringify({ ...old, activeGameIds: ['game-1'] })
+  ]
+  let stored = null
+  let writes = 0
+  globalThis.window = { localStorage: {
+    getItem() { return stored },
+    setItem() { writes += 1; throw new Error('Quota exceeded') }
+  } }
+  assert.equal((await api.getGameLibrary()).games.length, 0)
+  for (const raw of malformed) {
+    stored = raw
+    await assert.rejects(api.getGameLibrary(), /损坏或版本不兼容/)
+    await assert.rejects(api.updateGame('game-1', { favorite: true }), /损坏或版本不兼容/)
+    assert.throws(() => api.saveBrowserLibrary(api.createDemoLibrary()), /损坏或版本不兼容/)
+    assert.equal(stored, raw)
+  }
+  assert.equal(writes, 0)
+  stored = JSON.stringify(old)
+  await assert.rejects(api.updateGame('game-1', { favorite: true }), /保存失败/)
+  assert.equal(writes, 1)
+  assert.deepEqual(await api.getGameLibrary(), old)
+  globalThis.window = { get localStorage() { throw new Error('Access denied') } }
+  await assert.rejects(api.getGameLibrary(), /本地存储权限/)
+  assert.throws(() => api.saveBrowserLibrary(old), /本地存储权限/)
+})
+
+test('IPC snapshot and search validation retain read-only reasons and require explicit source warnings', async t => {
+  const previous = globalThis.window
+  t.after(() => { globalThis.window = previous })
+  globalThis.window = { __TAURI_INTERNALS__: {} }
+  const api = await importBundle('game-ipc-errors', {
+    stdin: {
+      contents: "export * from './src/api/games'; export { setResponse } from '@tauri-apps/api/tauri'",
+      loader: 'ts', resolveDir: root
+    },
+    plugins: [tauriStubPlugin()]
+  })
+  const value = { ...snapshotWithGame('Newer data'), readOnlyReason: '只读' }
+  api.setResponse(value)
+  assert.deepEqual(api.cloneLibrarySnapshot(await api.getGameLibrary()), value)
+  api.setResponse({ ...value, readOnlyReason: '' })
+  await assert.rejects(api.getGameLibrary(), /readOnlyReason/)
+  const result = { query: 'Original', candidates: [metadataCandidate(1)] }
+  for (const search of [() => api.searchGameMetadata('Original', 'all'), () => api.searchImportGameMetadata('game-1')]) {
+    for (const warnings of [undefined, 'unavailable', [null], ['   ']]) {
+      api.setResponse({ ...result, warnings })
+      await assert.rejects(search(), /warnings/)
+    }
+    const partial = { ...result, warnings: ['VNDB 请求失败'] }
+    api.setResponse(partial)
+    assert.deepEqual(await search(), partial)
+  }
+})
+
+test('metadata dialog keeps a manual choice and an active search across same-game polls and ignores stale replies', async t => {
+  const previous = globalThis.window
+  t.after(() => { globalThis.window = previous })
+  globalThis.window = { __TAURI_INTERNALS__: {} }
+  const filename = path.join(root, 'src', 'components', 'games', 'GameMetadataDialog.vue')
+  const { descriptor } = parse(readFileSync(filename, 'utf8'), { filename })
+  const { content } = compileScript(descriptor, { id: 'metadata-dialog' })
+  const bundle = await importBundle('game-metadata-dialog', {
+    stdin: {
+      contents: content + "\nexport { reactive, nextTick, effectScope } from 'vue'; export { setResponse } from '@tauri-apps/api/tauri'",
+      loader: 'ts', resolveDir: path.dirname(filename)
+    },
+    plugins: [tauriStubPlugin(), {
+      name: 'dialog-children',
+      setup(build) {
+        build.onResolve({ filter: /\.vue$|\/stores\/preferences$/ }, () => ({ path: 'stub', namespace: 'dialog' }))
+        build.onLoad({ filter: /.*/, namespace: 'dialog' }, () => ({
+          contents: 'export default {}; export const usePreferencesStore = () => ({})'
+        }))
+      }
+    }]
+  })
+  const scope = bundle.effectScope()
+  t.after(() => scope.stop())
+  const props = bundle.reactive({
+    open: true, game: { id: 'A', title: 'Local' }, readOnly: false, applying: false,
+    initialCandidates: [metadataCandidate(1), metadataCandidate(2)], initialWarnings: ['来源不完整']
+  })
+  const actions = []
+  const state = scope.run(() => bundle.default.setup(props, { expose() {}, emit: (...args) => actions.push(args) }))
+  assert.equal(state.selected.value, null)
+  assert.deepEqual(state.warnings.value, ['来源不完整'])
+  state.selected.value = state.candidates.value[1]
+  props.game = { ...props.game, title: 'Refreshed' }
+  await bundle.nextTick()
+  state.apply()
+  assert.deepEqual(actions, [['apply', metadataCandidate(2)]])
+  props.readOnly = true
+  state.apply()
+  assert.equal(actions.length, 1)
+  props.readOnly = false
+  let respond
+  bundle.setResponse(new Promise(resolve => { respond = resolve }))
+  state.query.value = 'Edited keyword'
+  const pending = state.search()
+  props.game = { ...props.game }
+  await bundle.nextTick()
+  assert.equal(state.searching.value, true)
+  assert.equal(state.query.value, 'Edited keyword')
+  respond({ query: 'Edited keyword', candidates: [metadataCandidate(3)], warnings: ['Bangumi 请求失败'] })
+  await pending
+  assert.deepEqual(state.candidates.value, [metadataCandidate(3)])
+  assert.deepEqual(state.warnings.value, ['Bangumi 请求失败'])
+  assert.equal(state.selected.value, null)
+  bundle.setResponse(new Promise(resolve => { respond = resolve }))
+  const stale = state.search()
+  props.initialCandidates = []
+  props.initialWarnings = []
+  props.game = { id: 'B', title: 'Next game' }
+  await bundle.nextTick()
+  respond({ query: 'Edited keyword', candidates: [metadataCandidate(4)], warnings: [] })
+  await stale
+  assert.equal(state.query.value, 'Next game')
+  assert.deepEqual(state.candidates.value, [])
+  assert.deepEqual(state.warnings.value, [])
+  assert.equal(state.searching.value, false)
+})
+
+function twoImportedGames() {
+  const snapshot = snapshotWithGame('A')
+  snapshot.games.push({ ...snapshot.games[0], id: 'game-2', title: 'B' })
+  return snapshot
+}
+
+test('removing a game waiting for a choice skips it and resumes the batch after an ambiguous search or error', async () => {
+  for (const failed of [false, true]) {
+    const { bundle, store } = await importStore('game-remove-choice-' + failed)
+    bundle.apiTest.configureImport(twoImportedGames(), {
+      'game-1': failed ? new Error('network unavailable') : { query: 'A', candidates: [metadataCandidate(1), metadataCandidate(2)] },
+      'game-2': { query: 'B', candidates: [metadataCandidate(3)] }
+    })
+    await store.importFiles()
+    await settledImports()
+    assert.equal(store.importMetadataJob.status, 'choosing')
+    await store.remove('game-1')
+    await settledImports()
+    assert.equal(store.importMetadataJob, null)
+    assert.deepEqual(store.games.map(game => game.id), ['game-2'])
+    assert.deepEqual(bundle.apiTest.matchCalls().map(call => call.id), ['game-2'])
+    assert.deepEqual(store.importMetadataSummary, { total: 2, matched: 1, skipped: 1, incomplete: 0 })
+  }
+})
+
+test('a removed game never blocks the next search or reopens a dialog when its late request settles', async () => {
+  for (const failed of [false, true]) {
+    const { bundle, store } = await importStore('game-remove-inflight-' + failed)
+    let finish
+    const pending = new Promise((resolve, reject) => {
+      finish = () => failed ? reject(new Error('late failure')) : resolve({ query: 'A', candidates: [metadataCandidate(1)], warnings: [] })
+    })
+    bundle.apiTest.configureImport(twoImportedGames(), {
+      'game-1': pending,
+      'game-2': { query: 'B', candidates: [metadataCandidate(2), metadataCandidate(3)] }
+    })
+    await store.importFolder()
+    assert.equal(store.importMetadataJob.status, 'searching')
+    await store.remove('game-1')
+    await settledImports()
+    assert.equal(store.importMetadataJob.gameId, 'game-2')
+    assert.equal(store.importMetadataJob.status, 'choosing')
+    finish()
+    await settledImports()
+    assert.equal(store.importMetadataJob.gameId, 'game-2')
+    assert.equal(store.importMetadataJob.error, '')
+    assert.deepEqual(bundle.apiTest.metadataCalls(), ['game-1', 'game-2'])
+    assert.deepEqual(bundle.apiTest.matchCalls(), [])
+    assert.equal(await store.applyImportMetadata(metadataCandidate(3)), true)
+    assert.deepEqual(store.importMetadataSummary, { total: 2, matched: 1, skipped: 1, incomplete: 0 })
+  }
+})
+
+test('a temporary read failure preserves a pending choice and a writable refresh resumes queued jobs once', async () => {
+  const { bundle, store } = await importStore('game-readonly-during-choice')
+  const api = bundle.apiTest
+  const games = twoImportedGames()
+  api.configureImport(games, {
+    'game-1': { query: 'A', candidates: [metadataCandidate(1), metadataCandidate(2)] },
+    'game-2': { query: 'B', candidates: [metadataCandidate(3)] }
+  })
+  await store.importFiles()
+  await settledImports()
+  const current = store.importMetadataJob
+  const poll = store.refresh()
+  api.rejectRefresh('读取失败')
+  assert.equal(await poll, false)
+  assert.equal(await store.applyImportMetadata(metadataCandidate(2)), false)
+  assert.equal(store.importMetadataJob, current)
+  assert.equal(current.status, 'choosing')
+  assert.equal(current.error, '')
+  assert.deepEqual(api.matchCalls(), [])
+  store.skipImportMetadata()
+  assert.equal(store.importMetadataJob.status, 'queued')
+  assert.deepEqual(api.metadataCalls(), ['game-1'])
+  const recovery = store.refresh()
+  api.resolveRefresh(games)
+  assert.equal(await recovery, true)
+  await settledImports()
+  assert.equal(store.importMetadataJob, null)
+  assert.deepEqual(api.metadataCalls(), ['game-1', 'game-2'])
+  assert.deepEqual(api.matchCalls().map(call => call.id), ['game-2'])
+  assert.deepEqual(store.importMetadataSummary, { total: 2, matched: 1, skipped: 1, incomplete: 0 })
 })

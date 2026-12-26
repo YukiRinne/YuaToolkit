@@ -16,7 +16,7 @@
               :aria-label="game.favorite ? `取消收藏 ${game.title}` : `收藏 ${game.title}`"
               :aria-pressed="game.favorite"
               :aria-busy="favoriteBusyIds.includes(game.id)"
-              :disabled="favoriteBusyIds.includes(game.id)"
+              :disabled="readOnly || favoriteBusyIds.includes(game.id)"
               @click="emit('favorite', game.id, !game.favorite)"
             >
               <span v-if="favoriteBusyIds.includes(game.id)" class="gl-spinner gl-spinner--small"></span>
@@ -49,13 +49,13 @@
               :aria-label="game.favorite ? `取消收藏 ${game.title}` : `收藏 ${game.title}`"
               :aria-pressed="game.favorite"
               :aria-busy="favoriteBusyIds.includes(game.id)"
-              :disabled="favoriteBusyIds.includes(game.id)"
+              :disabled="readOnly || favoriteBusyIds.includes(game.id)"
               @click="emit('favorite', game.id, !game.favorite)"
             >
               <span v-if="favoriteBusyIds.includes(game.id)" class="gl-spinner gl-spinner--small"></span>
               <AppIcon v-else name="heart" :size="15" />
             </button>
-            <button type="button" class="gl-card-launch" :disabled="!!launchingId || activeIds.includes(game.id)" :aria-label="activeIds.includes(game.id) ? `${game.title} 正在运行` : `启动 ${game.title}`" :aria-busy="launchingId === game.id" @click="emit('launch', game.id)">
+            <button type="button" class="gl-card-launch" :disabled="readOnly || !!launchingId || activeIds.includes(game.id)" :aria-label="activeIds.includes(game.id) ? `${game.title} 正在运行` : `启动 ${game.title}`" :aria-busy="launchingId === game.id" @click="emit('launch', game.id)">
               <span v-if="launchingId === game.id" class="gl-spinner gl-spinner--small"></span>
               <AppIcon v-else name="play" :size="12" />{{ activeIds.includes(game.id) ? '运行中' : launchingId === game.id ? '启动中' : '启动' }}
             </button>
@@ -76,7 +76,7 @@ import { formatPlayTime, getTagDisplayName, getTagOriginalName } from '../../uti
 import AppIcon from '../AppIcon.vue'
 import GameArtwork from './GameArtwork.vue'
 
-defineProps<{ games: Game[]; selectedId: string; activeIds: string[]; favoriteBusyIds: string[]; launchingId: string; layout: 'grid' | 'list' }>()
+defineProps<{ games: Game[]; selectedId: string; activeIds: string[]; favoriteBusyIds: string[]; launchingId: string; layout: 'grid' | 'list'; readOnly: boolean }>()
 const preferences = usePreferencesStore()
 const emit = defineEmits<{
   (event: 'select' | 'open-stage' | 'launch' | 'details', id: string): void

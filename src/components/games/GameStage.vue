@@ -26,7 +26,7 @@
               type="button"
               class="gl-launch-button"
               :class="{ 'is-running': active }"
-              :disabled="active || launching"
+              :disabled="readOnly || active || launching"
               :aria-busy="launching"
               :aria-label="active ? `${game.title} 正在运行` : launching ? `正在启动 ${game.title}` : `启动 ${game.title}`"
               @click="emit('launch')"
@@ -34,7 +34,7 @@
               <span v-if="launching" class="gl-spinner gl-spinner--small"></span>
               <AppIcon v-else name="play" :size="15" />{{ active ? '运行中' : launching ? '正在启动' : '启动游戏' }}
             </button>
-            <button type="button" class="gl-secondary-button" @click="emit('edit')"><AppIcon name="edit" :size="14" />编辑详情</button>
+            <button type="button" class="gl-secondary-button" :disabled="readOnly" @click="emit('edit')"><AppIcon name="edit" :size="14" />编辑详情</button>
             <button type="button" class="gl-secondary-button" aria-label="查看游戏资料" @click="emit('details')"><AppIcon name="info" :size="14" />资料与文件</button>
             <button
               type="button"
@@ -44,7 +44,7 @@
               :title="game.favorite ? '取消收藏' : '收藏游戏'"
               :aria-pressed="game.favorite"
               :aria-busy="favoriteBusy"
-              :disabled="favoriteBusy"
+              :disabled="readOnly || favoriteBusy"
               @click="emit('favorite', !game.favorite)"
             >
               <span v-if="favoriteBusy" class="gl-spinner gl-spinner--small"></span>
@@ -73,7 +73,7 @@ import { formatPlayTime, getTagDisplayName, getTagOriginalName } from '../../uti
 import AppIcon from '../AppIcon.vue'
 import GameArtwork from './GameArtwork.vue'
 
-const props = defineProps<{ game: Game; active: boolean; launching: boolean; favoriteBusy: boolean }>()
+const props = defineProps<{ game: Game; active: boolean; launching: boolean; favoriteBusy: boolean; readOnly: boolean }>()
 const preferences = usePreferencesStore()
 const emit = defineEmits<{
   (event: 'launch' | 'details' | 'edit'): void

@@ -6,6 +6,11 @@ use std::{
 };
 
 pub(crate) const LIBRARY_VERSION: u32 = 1;
+pub(crate) const SNAPSHOT_VERSION: u32 = 1;
+/// Maximum serialized size shared by the live library and backup manifest.
+/// Keeping this boundary in the model module prevents a successful write from
+/// producing a file that the next startup or restore path refuses to read.
+pub(crate) const MAX_LIBRARY_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -153,6 +158,8 @@ pub struct PlaySession {
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySnapshot {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<String>,
     pub games: Vec<Game>,
     pub sessions: Vec<PlaySession>,
     pub active_game_ids: Vec<String>,
@@ -197,9 +204,10 @@ pub struct ImportResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImportMetadataSearchResult {
+pub struct MetadataSearchResult {
     pub query: String,
     pub candidates: Vec<MetadataCandidate>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

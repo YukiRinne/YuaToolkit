@@ -29,6 +29,10 @@
       </label>
     </form>
 
+    <div v-if="warnings.length" class="gl-library-notice" role="alert">
+      <AppIcon name="alert" :size="16" />
+      <span><strong>部分资料来源未返回结果，请重新搜索或手动确认。</strong>{{ warnings.join(' ') }}</span>
+    </div>
     <div class="gl-metadata-results" aria-live="polite">
       <div v-if="searching" class="gl-dialog-loading">
         <span class="gl-spinner"></span>
@@ -90,7 +94,7 @@
         <p class="gl-footer-note">{{ selected ? `已选择：${selected.title}` : '尚未选择候选资料' }}</p>
         <div>
           <button type="button" class="gl-secondary-button" :disabled="applying" @click="emit('close')">{{ importMode ? '跳过此游戏' : '取消' }}</button>
-          <button type="button" class="gl-primary-button" :disabled="!selected || applying || searching" :aria-busy="applying" @click="apply">
+          <button type="button" class="gl-primary-button" :disabled="!selected || applying || searching || readOnly" :aria-busy="applying" @click="apply">
             <span v-if="applying" class="gl-spinner gl-spinner--small"></span>{{ applying ? '更新封面与中文资料中' : '应用所选资料' }}
           </button>
         </div>
@@ -112,11 +116,13 @@ const props = defineProps<{
   open: boolean
   game: Game | null
   applying: boolean
+  readOnly: boolean
   applyError: string
   importMode?: boolean
   importProgress?: string
   initialQuery?: string
   initialCandidates?: MetadataCandidate[]
+  initialWarnings?: string[]
 }>()
 const preferences = usePreferencesStore()
 
@@ -133,16 +139,18 @@ const selected = ref<MetadataCandidate | null>(null)
 const searching = ref(false)
 const searched = ref(false)
 const error = ref('')
+const warnings = ref<string[]>([])
 const brokenImages = reactive(new Set<string>())
 let searchGeneration = 0
 
-watch(() => [props.open, props.game?.id], () => {
+watch([() => props.open, () => props.game?.id], () => {
   searchGeneration += 1
   searching.value = false
   if (!props.open) return
   query.value = props.initialQuery || props.game?.originalTitle || props.game?.title || ''
   source.value = 'all'
   candidates.value = props.initialCandidates ? [...props.initialCandidates] : []
+  warnings.value = props.initialWarnings ? [...props.initialWarnings] : []
   selected.value = null
   searched.value = !!props.initialCandidates
   error.value = ''
@@ -154,6 +162,7 @@ watch([query, source], () => {
   searching.value = false
   selected.value = null
   candidates.value = []
+  warnings.value = []
   searched.value = false
   error.value = ''
 }, { flush: 'sync' })
@@ -166,10 +175,14 @@ async function search() {
   error.value = ''
   selected.value = null
   candidates.value = []
+  warnings.value = []
   const generation = ++searchGeneration
   try {
     const result = await searchGameMetadata(query.value.trim(), source.value)
-    if (generation === searchGeneration && props.open) candidates.value = result
+    if (generation === searchGeneration && props.open) {
+      candidates.value = result.candidates
+      warnings.value = result.warnings
+    }
   } catch (cause) {
     if (generation === searchGeneration) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -178,7 +191,7 @@ async function search() {
 }
 
 function apply() {
-  if (selected.value && !props.applying) emit('apply', selected.value)
+  if (selected.value && !props.applying && !props.readOnly) emit('apply', selected.value)
 }
 
 function markBroken(url: string) { brokenImages.add(url) }

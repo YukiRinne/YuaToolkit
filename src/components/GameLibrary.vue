@@ -16,10 +16,10 @@
       <div class="gl-page-actions">
         <n-button :loading="busy === 'refresh'" :disabled="!!busy" @click="refreshLibrary()"><template #icon><AppIcon name="refresh" :size="16" /></template>刷新游戏库</n-button>
         <n-dropdown trigger="click" :options="importOptions" @select="handleLibraryAction">
-          <n-button type="primary" :loading="busy === 'files' || busy === 'folder'" :disabled="!!busy || !!store.importMetadataJob"><template #icon><AppIcon name="plus" :size="16" /></template>添加游戏<AppIcon name="chevronDown" :size="12" /></n-button>
+          <n-button type="primary" :loading="busy === 'files' || busy === 'folder'" :disabled="libraryActionsBlocked"><template #icon><AppIcon name="plus" :size="16" /></template>添加游戏<AppIcon name="chevronDown" :size="12" /></n-button>
         </n-dropdown>
         <n-dropdown trigger="click" :options="backupOptions" @select="handleLibraryAction">
-          <button type="button" class="gl-icon-button gl-library-more" aria-label="更多游戏库操作" title="备份与恢复" :disabled="!!busy || !!store.importMetadataJob"><AppIcon name="more" :size="18" /></button>
+          <button type="button" class="gl-icon-button gl-library-more" aria-label="更多游戏库操作" title="备份与恢复" :disabled="libraryActionsBlocked"><AppIcon name="more" :size="18" /></button>
         </n-dropdown>
       </div>
     </div>
@@ -70,21 +70,27 @@
 
     <div class="gl-library-body">
       <div v-if="store.importMetadataSummary" class="gl-import-notice" :class="{ 'has-warnings': store.importMetadataSummary.incomplete > 0 }" role="status" aria-live="polite">
-        <span v-if="store.importMetadataJob && store.importMetadataJob.status !== 'choosing'" class="gl-spinner gl-spinner--small"></span>
+        <span v-if="store.importMetadataJob && !readOnly && store.importMetadataJob.status !== 'choosing'" class="gl-spinner gl-spinner--small"></span>
         <AppIcon v-else :name="store.importMetadataJob ? 'sparkles' : 'check'" :size="17" />
         <div><strong>{{ importStatus }}</strong><p>{{ importSummary }}</p></div>
         <button v-if="!store.importMetadataJob" type="button" class="gl-icon-button" aria-label="关闭导入结果" @click="store.dismissImportMetadataSummary()"><AppIcon name="x" :size="15" /></button>
       </div>
-      <div v-if="store.error" class="gl-library-notice" role="alert">
+      <div v-if="store.error || readOnly" class="gl-library-notice" role="alert">
         <AppIcon name="alert" :size="16" />
-        <span><strong>游戏库暂时无法更新</strong>{{ store.error }}</span>
-        <button type="button" class="gl-text-button" @click="refreshLibrary()">重试</button>
+        <span><strong>{{ store.readError ? '游戏库读取失败，已暂停写入' : readOnly ? '游戏库为只读' : '游戏库暂时无法更新' }}</strong>{{ store.readOnlyReason || store.error }}</span>
+        <button type="button" class="gl-text-button" :disabled="!!busy" @click="refreshLibrary()">重新读取</button>
       </div>
 
       <div v-if="initializing" class="gl-library-loading" aria-live="polite">
         <span class="gl-spinner"></span>
         <strong>正在读取本地游戏库</strong>
         <p>封面与游玩记录仍保存在本机。</p>
+      </div>
+
+      <div v-else-if="!store.games.length && readOnly" class="gl-library-loading">
+        <AppIcon name="alert" :size="25" />
+        <strong>{{ store.readError ? '暂时无法显示游戏库' : '只读游戏库中没有可显示的作品' }}</strong>
+        <p>原有数据会保留在本机。</p>
       </div>
 
       <GameEmptyState
@@ -107,6 +113,7 @@
         <div class="gl-stage-layout">
           <GameStage
             :game="selectedGame"
+            :read-only="readOnly"
             :active="store.activeGameIds.includes(selectedGame.id)"
             :launching="launchingId === selectedGame.id"
             :favorite-busy="favoriteBusyIds.includes(selectedGame.id)"
@@ -121,6 +128,7 @@
 
       <GameCollection
         v-else-if="store.view === 'collection'"
+        :read-only="readOnly"
         :games="visibleGames"
         :selected-id="store.selectedId ?? ''"
         :active-ids="store.activeGameIds"
@@ -136,6 +144,7 @@
 
       <GameCalendar
         v-else-if="store.view === 'calendar'"
+        :read-only="readOnly"
         :sessions="calendarSessions"
         :games="visibleGames"
         :deleting-session-id="deletingRecordId"
@@ -147,6 +156,8 @@
 
     <GameDetailsDrawer
       :open="detailsOpen"
+      :read-only="readOnly"
+      :metadata-blocked="metadataBlocked"
       :game="dialogGame"
       :image-busy="imageBusy"
       :reveal-busy="revealBusyId === dialogGame?.id"
@@ -159,10 +170,12 @@
 
     <GameEditDialog
       :open="editOpen"
+      :read-only="readOnly"
+      :metadata-blocked="metadataBlocked"
       :game="dialogGame"
       :saving="busy === 'edit'"
       :removing="busy === 'remove'"
-      :error="editError"
+      :error="store.readOnlyReason || editError"
       @close="closeEditDialog"
       @save="saveDetails"
       @remove="removeSelected"
@@ -171,22 +184,26 @@
 
     <GameMetadataDialog
       :open="metadataOpen"
+      :read-only="readOnly"
       :game="dialogGame"
       :applying="busy === 'metadata'"
-      :apply-error="metadataError"
+      :apply-error="store.readOnlyReason || metadataError"
       @close="closeMetadataDialog"
       @apply="applyMetadata"
+      @search="metadataError = ''"
     />
 
     <GameMetadataDialog
-      :open="!!importChoice && !metadataOpen && !editOpen && !detailsOpen && !recordOpen"
+      :open="!!importChoiceGame && !metadataOpen && !editOpen && !detailsOpen && !recordOpen"
+      :read-only="readOnly"
       :game="importChoiceGame"
       :applying="importChoice?.status === 'applying'"
-      :apply-error="importChoice?.error ?? ''"
+      :apply-error="store.readOnlyReason || importChoice?.error || ''"
       import-mode
       :import-progress="importQueueProgress"
       :initial-query="importChoice?.query"
       :initial-candidates="importChoice?.candidates"
+      :initial-warnings="importChoice?.warnings"
       @close="store.skipImportMetadata()"
       @apply="applyImportMetadata"
       @search="clearImportMetadataError"
@@ -194,11 +211,12 @@
 
     <GameRecordDialog
       :open="recordOpen"
+      :read-only="readOnly"
       :games="store.games"
       :initial-game-id="recordGameId"
       :initial-date="recordDate"
       :saving="busy === 'record'"
-      :error="recordError"
+      :error="store.readOnlyReason || recordError"
       @close="closeRecordDialog"
       @save="saveRecord"
     />
@@ -256,6 +274,11 @@ let pollTimer: number | null = null
 let mounted = true
 
 const canLoadDemo = !isTauri() && typeof (store as typeof store & DemoCapableStore).loadDemo === 'function'
+const readOnly = computed(() => !!store.readOnlyReason)
+const libraryActionsBlocked = computed(() => initializing.value || readOnly.value || !!busy.value || !!store.importMetadataJob)
+const metadataBlocked = computed(() => store.readOnlyReason || (store.importMetadataJob
+  ? '请等待批量资料匹配完成，再重新匹配。'
+  : busy.value ? '请等待当前操作完成。' : ''))
 const selectedGame = computed(() => store.selectedGame ?? null)
 const dialogGame = computed(() => selectedGameId.value ? store.games.find(game => game.id === selectedGameId.value) ?? null : selectedGame.value)
 const importChoice = computed(() => store.importMetadataJob?.needsChoice ? store.importMetadataJob : null)
@@ -267,6 +290,7 @@ const importQueueProgress = computed(() => {
 const importStatus = computed(() => {
   const job = store.importMetadataJob
   if (!job) return store.importMetadataSummary?.incomplete ? '导入处理完成，部分资料需重试' : '导入处理完成'
+  if (readOnly.value) return '游戏库暂时只读，资料匹配已暂停'
   const title = store.games.find(game => game.id === job.gameId)?.title ?? '游戏'
   if (job.status === 'applying') return `正在更新“${title}”的封面与中文资料`
   if (job.status === 'choosing') return `“${title}”等待确认资料`
@@ -286,12 +310,12 @@ const favoriteCount = computed(() => store.games.filter(game => game.favorite).l
 const finishedCount = computed(() => store.games.filter(game => game.status === 'finished').length)
 const playingCount = computed(() => store.games.filter(game => game.status === 'playing').length)
 const importOptions = computed<DropdownOption[]>(() => [
-  { key: 'files', label: '导入可执行文件', disabled: !!busy.value || !!store.importMetadataJob },
-  { key: 'folder', label: '导入游戏文件夹', disabled: !!busy.value || !!store.importMetadataJob },
+  { key: 'files', label: '导入可执行文件', disabled: libraryActionsBlocked.value },
+  { key: 'folder', label: '导入游戏文件夹', disabled: libraryActionsBlocked.value },
 ])
 const backupOptions = computed<DropdownOption[]>(() => [
-  { key: 'export', label: '导出游戏库备份', disabled: !!busy.value || !!store.importMetadataJob },
-  { key: 'restore', label: '从备份恢复', disabled: !!busy.value || !!store.importMetadataJob },
+  { key: 'export', label: '导出游戏库备份', disabled: libraryActionsBlocked.value },
+  { key: 'restore', label: '从备份恢复', disabled: libraryActionsBlocked.value },
 ])
 const visibleGameIds = computed(() => new Set(visibleGames.value.map(game => game.id)))
 const calendarSessions = computed(() => store.sessions.filter(session => visibleGameIds.value.has(session.gameId)))
@@ -342,7 +366,7 @@ onUnmounted(() => {
 })
 
 async function refreshLibrary(notify = true) {
-  if (busy.value === 'refresh') return
+  if (busy.value) return
   busy.value = 'refresh'
   try {
     const ok = await store.refresh()
@@ -351,7 +375,8 @@ async function refreshLibrary(notify = true) {
       if (notify) message.error(store.error || '游戏库刷新失败')
       return
     }
-    if (notify) message.success(`游戏库已刷新，共 ${store.games.length} 部作品`)
+    if (notify && readOnly.value) message.warning(store.readOnlyReason)
+    else if (notify) message.success(`游戏库已刷新，共 ${store.games.length} 部作品`)
   } catch (cause) {
     if (notify) message.error(errorText(cause))
   } finally {
@@ -368,7 +393,7 @@ async function importFolder() {
 }
 
 async function importGames(kind: 'files' | 'folder') {
-  if (busy.value || store.importMetadataJob) return
+  if (libraryActionsBlocked.value) return
   const before = store.games.length
   busy.value = kind
   try {
@@ -528,7 +553,7 @@ async function removeSelected() {
 }
 
 function openMetadataDialog() {
-  if (!dialogGame.value || busy.value || store.importMetadataJob) return
+  if (!dialogGame.value || metadataBlocked.value) return
   selectedGameId.value = dialogGame.value.id
   detailsOpen.value = false
   editOpen.value = false
@@ -621,7 +646,7 @@ async function removeRecord(session: PlaySession) {
 }
 
 async function exportBackup() {
-  if (busy.value) return
+  if (libraryActionsBlocked.value) return
   busy.value = 'export'
   try {
     const exported = await store.exportBackup()
@@ -635,7 +660,7 @@ async function exportBackup() {
 }
 
 async function restoreBackup() {
-  if (busy.value) return
+  if (libraryActionsBlocked.value) return
   if (!window.confirm('从备份恢复会替换当前游戏库资料。\n\n备份损坏时当前资料会保持不变。继续选择备份吗？')) return
   busy.value = 'restore'
   try {

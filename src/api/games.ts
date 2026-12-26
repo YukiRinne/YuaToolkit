@@ -5,7 +5,7 @@ import type {
   GameStatus,
   GameTag,
   ImportResult,
-  ImportMetadataSearchResult,
+  MetadataSearchResult,
   LibrarySnapshot,
   MetadataCandidate,
   PlaySession
@@ -190,6 +190,7 @@ export function assertLibrarySnapshot(
     invalid(command, 'activeGameIds must contain non-empty strings')
   }
   requiredString(value, 'dataDir', command)
+  if (value.readOnlyReason !== undefined) requiredString(value, 'readOnlyReason', command, false)
 
   for (const game of value.games) assertGame(game, command)
   for (const session of value.sessions) assertSession(session, command)
@@ -200,9 +201,16 @@ export function assertLibrarySnapshot(
   assertUniqueIds(value.activeGameIds, 'activeGameIds', command)
 
   const knownGames = new Set(gameIds)
-  if (value.activeGameIds.some(id => !knownGames.has(id))) {
-    invalid(command, 'activeGameIds contains an unknown game')
+  const running = new Set(value.activeGameIds)
+  for (const session of value.sessions) {
+    if (!knownGames.has(session.gameId)) invalid(command, 'sessions contains an unknown game')
+    if (session.endedAt !== null) {
+      if (session.endedAt < session.startedAt) invalid(command, 'session ends before its start')
+    } else if (session.kind !== 'tracked' || !running.delete(session.gameId)) {
+      invalid(command, 'invalid or duplicate running session')
+    }
   }
+  if (running.size) invalid(command, 'activeGameIds contains a game without a running session')
 }
 
 export function assertGamePatch(value: unknown, command = 'game patch'): asserts value is GamePatch {
@@ -307,7 +315,8 @@ export function cloneLibrarySnapshot(snapshot: LibrarySnapshot): LibrarySnapshot
     })),
     sessions: snapshot.sessions.map(session => ({ ...session })),
     activeGameIds: [...snapshot.activeGameIds],
-    dataDir: snapshot.dataDir
+    dataDir: snapshot.dataDir,
+    ...(snapshot.readOnlyReason ? { readOnlyReason: snapshot.readOnlyReason } : {})
   }
 }
 
@@ -321,49 +330,41 @@ function emptySnapshot(dataDir = 'browser'): LibrarySnapshot {
   }
 }
 
-let memorySnapshot = emptySnapshot()
 let browserIdCounter = 0
 
-function storage(): Storage | null {
-  if (typeof window === 'undefined') return null
+function readBrowserLibrary(): LibrarySnapshot {
+  let raw: string | null
   try {
-    return window.localStorage
+    raw = window.localStorage.getItem(BROWSER_LIBRARY_STORAGE_KEY)
   } catch {
-    return null
+    throw new Error('无法读取浏览器游戏库，请检查本地存储权限后重试。')
+  }
+  if (raw === null) return emptySnapshot()
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    assertLibrarySnapshot(parsed, 'browser game library')
+    return parsed
+  } catch {
+    throw new Error('浏览器游戏库损坏或版本不兼容，已保留原数据。')
   }
 }
 
-function readBrowserLibrary(): LibrarySnapshot {
-  const store = storage()
-  if (!store) return cloneLibrarySnapshot(memorySnapshot)
-
+function writeBrowserLibrary(snapshot: LibrarySnapshot): void {
+  assertLibrarySnapshot(snapshot, 'browser game update')
+  if (snapshot.readOnlyReason) throw new Error(snapshot.readOnlyReason)
   try {
-    const raw = store.getItem(BROWSER_LIBRARY_STORAGE_KEY)
-    if (raw === null) {
-      memorySnapshot = emptySnapshot()
-      return cloneLibrarySnapshot(memorySnapshot)
-    }
-    const parsed: unknown = JSON.parse(raw)
-    assertLibrarySnapshot(parsed, 'browser game library')
-    memorySnapshot = cloneLibrarySnapshot(parsed)
+    window.localStorage.setItem(BROWSER_LIBRARY_STORAGE_KEY, JSON.stringify(snapshot))
   } catch {
-    memorySnapshot = emptySnapshot()
+    throw new Error('浏览器游戏库保存失败，请检查本地存储权限和可用空间。')
   }
-  return cloneLibrarySnapshot(memorySnapshot)
 }
 
 export function saveBrowserLibrary(snapshot: LibrarySnapshot): boolean {
-  const clean = cloneLibrarySnapshot(snapshot)
-  memorySnapshot = clean
-  const store = storage()
-  if (!store) return false
-
-  try {
-    store.setItem(BROWSER_LIBRARY_STORAGE_KEY, JSON.stringify(clean))
-    return true
-  } catch {
-    return false
-  }
+  // A demo load must never overwrite a library we could not read.
+  const current = readBrowserLibrary()
+  if (current.readOnlyReason) throw new Error(current.readOnlyReason)
+  writeBrowserLibrary(snapshot)
+  return true
 }
 
 function browserUnavailable(action: string): never {
@@ -406,9 +407,9 @@ function updateBrowserLibrary(
   updater: (current: LibrarySnapshot, now: number) => LibrarySnapshot
 ): LibrarySnapshot {
   const current = readBrowserLibrary()
+  if (current.readOnlyReason) throw new Error(current.readOnlyReason)
   const next = updater(current, Date.now())
-  assertLibrarySnapshot(next, 'browser game update')
-  saveBrowserLibrary(next)
+  writeBrowserLibrary(next)
   return cloneLibrarySnapshot(next)
 }
 
@@ -690,10 +691,20 @@ export async function removeGame(id: string): Promise<LibrarySnapshot> {
   return invokeSnapshot('remove_game', { id })
 }
 
+function assertMetadataSearchResult(value: unknown, command: string): asserts value is MetadataSearchResult {
+  if (!isRecord(value)) invalid(command, 'result must be an object')
+  requiredString(value, 'query', command)
+  if (!Array.isArray(value.candidates)) invalid(command, 'candidates must be an array')
+  for (const candidate of value.candidates) assertMetadataCandidate(candidate, command)
+  if (!Array.isArray(value.warnings) || !value.warnings.every(item => typeof item === 'string' && item.trim())) {
+    invalid(command, 'warnings must contain non-empty strings')
+  }
+}
+
 export async function searchGameMetadata(
   query: string,
   source: 'all' | 'bangumi' | 'vndb'
-): Promise<MetadataCandidate[]> {
+): Promise<MetadataSearchResult> {
   if (!isTauri()) browserUnavailable('搜索在线元数据')
   if (typeof query !== 'string' || query.trim() === '') {
     throw new Error('搜索关键词不能为空')
@@ -703,21 +714,17 @@ export async function searchGameMetadata(
   }
 
   const result = await invoke<unknown>('search_game_metadata', { query, source })
-  if (!Array.isArray(result)) invalid('search_game_metadata', 'expected an array')
-  for (const candidate of result) assertMetadataCandidate(candidate)
+  assertMetadataSearchResult(result, 'search_game_metadata')
   return result
 }
 
-export async function searchImportGameMetadata(id: string): Promise<ImportMetadataSearchResult> {
+export async function searchImportGameMetadata(id: string): Promise<MetadataSearchResult> {
   if (!id?.trim()) throw new Error('searchImportGameMetadata requires a game id')
   if (!isTauri()) browserUnavailable('自动获取游戏资料')
   const command = 'search_import_game_metadata'
   const result = await invoke<unknown>(command, { id })
-  if (!isRecord(result)) invalid(command, 'result must be an object')
-  requiredString(result, 'query', command)
-  if (!Array.isArray(result.candidates)) invalid(command, 'candidates must be an array')
-  for (const candidate of result.candidates) assertMetadataCandidate(candidate, command)
-  return result as unknown as ImportMetadataSearchResult
+  assertMetadataSearchResult(result, command)
+  return result
 }
 
 export async function applyGameMetadata(

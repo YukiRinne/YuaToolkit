@@ -13,9 +13,9 @@
         <div class="gl-form-section-heading">
           <div>
             <h3>基础信息</h3>
-            <p>标题和标签会同步用于搜索与筛选。</p>
+            <p>{{ metadataBlocked || '标题和标签会同步用于搜索与筛选。' }}</p>
           </div>
-          <button type="button" class="gl-secondary-button" :disabled="saving || removing" @click="emit('metadata')"><AppIcon name="sparkles" :size="15" />匹配网络资料</button>
+          <button type="button" class="gl-secondary-button" :disabled="saving || removing || !!metadataBlocked" :title="metadataBlocked || undefined" @click="emit('metadata')"><AppIcon name="sparkles" :size="15" />匹配网络资料</button>
         </div>
         <div class="gl-form-grid">
           <label class="gl-field gl-field--wide">
@@ -81,12 +81,12 @@
 
     <template #footer>
       <div class="gl-dialog-footer-split">
-        <button type="button" class="gl-danger-button" :disabled="saving || removing" @click="emit('remove')">
+        <button type="button" class="gl-danger-button" :disabled="saving || removing || readOnly" @click="emit('remove')">
           <span v-if="removing" class="gl-spinner gl-spinner--small"></span><AppIcon v-else name="trash" :size="15" />从游戏库移除
         </button>
         <div>
           <button type="button" class="gl-secondary-button" :disabled="saving || removing" @click="emit('close')">取消</button>
-          <button type="button" class="gl-primary-button" :disabled="saving || removing || !game" :aria-busy="saving" @click="submit">
+          <button type="button" class="gl-primary-button" :disabled="saving || removing || !game || readOnly" :aria-busy="saving" @click="submit">
             <span v-if="saving" class="gl-spinner gl-spinner--small"></span>{{ saving ? '正在保存' : '保存修改' }}
           </button>
         </div>
@@ -107,6 +107,8 @@ const props = defineProps<{
   game: Game | null
   saving: boolean
   removing: boolean
+  readOnly: boolean
+  metadataBlocked: string
   error: string
 }>()
 
@@ -163,7 +165,7 @@ watch([() => props.open, () => props.game?.id], ([open]) => {
 }, { immediate: true })
 
 function submit() {
-  if (props.saving || props.removing || !props.game) return
+  if (props.saving || props.removing || !props.game || props.readOnly) return
   const patch: GamePatch = {}
   for (const key of ['title', 'originalTitle', 'developer', 'releaseDate', 'executable', 'workingDir'] as const) {
     if (form[key] !== initialForm[key]) patch[key] = form[key].trim()

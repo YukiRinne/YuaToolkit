@@ -8,7 +8,7 @@ mod process;
 mod store;
 
 pub use model::{
-    GamePatch, ImportMetadataSearchResult, ImportResult, LibrarySnapshot, MetadataCandidate,
+    GamePatch, ImportResult, LibrarySnapshot, MetadataCandidate, MetadataSearchResult,
 };
 
 use art::ArtManager;
@@ -42,6 +42,11 @@ impl GameState {
 
 impl Backend {
     fn snapshot(&mut self) -> Result<LibrarySnapshot, String> {
+        // A future format may include unfinished sessions from another run.
+        // Only the store can project those records into a frozen read-only view.
+        if self.store.ensure_writable().is_err() {
+            return self.store.snapshot();
+        }
         let now = unix_ms();
         for session in &mut self.store.library.sessions {
             if session.kind == PlaySessionKind::Tracked && session.ended_at.is_none() {
@@ -85,7 +90,6 @@ impl Backend {
     }
 
     fn finish_session(&mut self, session_id: &str, interrupted: bool) -> Result<(), String> {
-        let now = unix_ms();
         let session = self
             .store
             .library
@@ -97,11 +101,45 @@ impl Backend {
             self.store.library.heartbeats.remove(session_id);
             return self.save();
         }
+        // A system clock correction must not make the record impossible to save.
+        let now = unix_ms().max(session.started_at);
         session.ended_at = Some(now);
         session.duration_seconds = duration_seconds(session.started_at, now);
         session.interrupted = interrupted;
         self.store.library.heartbeats.remove(session_id);
         self.save()
+    }
+}
+
+fn finish_monitored_session(
+    backend: &Arc<Mutex<Backend>>,
+    game_id: &str,
+    session_id: &str,
+    interrupted: bool,
+    wait_before_retry: impl FnOnce(),
+) {
+    let pending = {
+        let mut state = lock_backend(backend);
+        if state.active_processes.get(game_id).map(String::as_str) != Some(session_id) {
+            return;
+        }
+        // The process has stopped. A disk error must not resurrect it in memory.
+        state.active_processes.remove(game_id);
+        match state.finish_session(session_id, interrupted) {
+            Ok(()) => return,
+            Err(error) => eprintln!("[YuaToolkit] 保存已结束会话 {session_id} 失败: {error}"),
+        }
+        state.store.find_session(session_id).cloned()
+    };
+    let Some(pending) = pending else { return };
+    // Release the lock during the one retry delay. An edit or restore may have
+    // removed or replaced the record; only save the current library if it still matches.
+    wait_before_retry();
+    let mut state = lock_backend(backend);
+    if state.store.find_session(session_id) == Some(&pending) {
+        if let Err(error) = state.save() {
+            eprintln!("[YuaToolkit] 重试保存会话 {session_id} 失败: {error}");
+        }
     }
 }
 
@@ -125,10 +163,19 @@ pub(crate) fn initialize(app: &AppHandle, fallback: Option<PathBuf>) -> Result<G
 }
 
 fn open_store_candidates(candidates: Vec<PathBuf>) -> Result<GameStore, String> {
+    // An existing library takes precedence over creating an empty one, even
+    // when a previously unavailable preferred directory becomes writable.
+    if let Some(directory) = candidates.iter().find(|path| GameStore::has_library(path)) {
+        return Ok(GameStore::open(directory.clone())
+            .unwrap_or_else(|error| GameStore::unavailable(directory.clone(), error)));
+    }
     let mut failures = Vec::new();
     for directory in candidates {
         match GameStore::open(directory.clone()) {
             Ok(store) => return Ok(store),
+            Err(error) if GameStore::has_library(&directory) => {
+                return Ok(GameStore::unavailable(directory, error));
+            }
             Err(error) => {
                 eprintln!(
                     "[YuaToolkit] 游戏数据目录不可用 {}: {error}",
@@ -189,6 +236,7 @@ pub async fn import_games(
     }
     let backend = state.arc();
     tauri::async_runtime::spawn_blocking(move || {
+        lock_backend(&backend).store.ensure_writable()?;
         let scan = import::discover_games(&paths, scan_folders);
         let mut state = lock_backend(&backend);
         let previous = state.store.library.clone();
@@ -230,6 +278,7 @@ pub async fn update_game(
     let backend = state.arc();
     tauri::async_runtime::spawn_blocking(move || {
         let mut state = lock_backend(&backend);
+        state.store.ensure_writable()?;
         let mut game = state
             .store
             .find_game(&id)
@@ -343,7 +392,7 @@ pub async fn remove_game(
 pub async fn search_game_metadata(
     query: String,
     source: String,
-) -> Result<Vec<MetadataCandidate>, String> {
+) -> Result<MetadataSearchResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         metadata::MetadataClient::new()?.search(&query, &source)
     })
@@ -355,7 +404,7 @@ pub async fn search_game_metadata(
 pub async fn search_import_game_metadata(
     state: State<'_, GameState>,
     id: String,
-) -> Result<ImportMetadataSearchResult, String> {
+) -> Result<MetadataSearchResult, String> {
     let backend = state.arc();
     tauri::async_runtime::spawn_blocking(move || {
         let queries = {
@@ -366,11 +415,7 @@ pub async fn search_import_game_metadata(
                 .ok_or_else(|| format!("找不到游戏: {id}"))?;
             import::metadata_queries(game)
         };
-        let candidates = metadata::MetadataClient::new()?.search_import(&queries)?;
-        Ok(ImportMetadataSearchResult {
-            query: queries.first().cloned().unwrap_or_default(),
-            candidates,
-        })
+        metadata::MetadataClient::new()?.search_import(&queries)
     })
     .await
     .map_err(|error| format!("导入资料查询任务失败: {error}"))?
@@ -382,15 +427,13 @@ pub async fn apply_game_metadata(
     id: String,
     candidate: MetadataCandidate,
 ) -> Result<LibrarySnapshot, String> {
-    if candidate.source_id.trim().is_empty() {
-        return Err("元数据候选缺少来源 ID".to_string());
-    }
-    if !matches!(candidate.source.as_str(), "vndb" | "bangumi") {
-        return Err(format!("不支持的元数据来源: {}", candidate.source));
+    if !metadata::valid_source_id(&candidate.source, &candidate.source_id) {
+        return Err("元数据候选的来源或 ID 无效，请重新搜索".to_string());
     }
     let backend = state.arc();
     let (managed_dir, data_dir) = {
         let state = lock_backend(&backend);
+        state.store.ensure_writable()?;
         if state.store.find_game(&id).is_none() {
             return Err(format!("找不到游戏: {id}"));
         }
@@ -418,12 +461,7 @@ pub async fn apply_game_metadata(
             let localization =
                 scope.spawn(|| match localization::LocalizationClient::new(&data_dir) {
                     Ok(mut client) => client.localize(full.clone()),
-                    Err(error) => localization::LocalizedMetadata {
-                        candidate: full.clone(),
-                        description_original: String::new(),
-                        translation_source: String::new(),
-                        warnings: vec![format!("中文转换暂不可用，已保留来源资料：{error}")],
-                    },
+                    Err(error) => localization::LocalizedMetadata::offline(full.clone(), error),
                 });
             let mut download = |url: &str, kind: &str| {
                 if url.is_empty() {
@@ -444,9 +482,7 @@ pub async fn apply_game_metadata(
             let background = download(&full.background_url, "background");
             (localization.join(), cover, background)
         });
-        let mut localized =
-            localized.map_err(|_| "中文转换任务失败，请重新匹配资料".to_string())?;
-        warnings.append(&mut localized.warnings);
+        let localized = localized.map_err(|_| "中文转换任务失败，请重新匹配资料".to_string())?;
 
         let mut state = lock_backend(&backend);
         let previous = state.store.library.clone();
@@ -454,7 +490,7 @@ pub async fn apply_game_metadata(
             .store
             .find_game_mut(&id)
             .ok_or_else(|| format!("找不到游戏: {id}"))?;
-        apply_metadata_text(game, localized);
+        warnings.extend(apply_metadata_text(game, localized));
         if let Some(cover) = cover {
             game.cover_path = cover;
         }
@@ -484,6 +520,7 @@ pub async fn pick_game_image(
     }
     let backend = state.arc();
     tauri::async_runtime::spawn_blocking(move || {
+        lock_backend(&backend).store.ensure_writable()?;
         let Some(path) = rfd::FileDialog::new()
             .set_title(if kind == "cover" {
                 "选择游戏封面"
@@ -534,6 +571,7 @@ pub async fn launch_game(
     let monitor_backend = backend.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut state = lock_backend(&backend);
+        state.store.ensure_writable()?;
         if state.has_active_game(&id) {
             return Err("该游戏已经在运行，不能重复启动".to_string());
         }
@@ -679,6 +717,7 @@ pub async fn delete_play_record(
 pub async fn export_game_library(state: State<'_, GameState>) -> Result<bool, String> {
     let backend = state.arc();
     tauri::async_runtime::spawn_blocking(move || {
+        lock_backend(&backend).store.ensure_writable()?;
         let Some(path) = rfd::FileDialog::new()
             .set_title("导出游戏库备份")
             .add_filter("YuaToolkit 游戏库备份", &["yuagames"])
@@ -711,6 +750,7 @@ pub async fn import_game_library(
 ) -> Result<Option<LibrarySnapshot>, String> {
     let backend = state.arc();
     tauri::async_runtime::spawn_blocking(move || {
+        lock_backend(&backend).store.ensure_writable()?;
         let Some(path) = rfd::FileDialog::new()
             .set_title("恢复游戏库备份")
             .add_filter("YuaToolkit 游戏库备份", &["yuagames"])
@@ -745,9 +785,20 @@ pub async fn import_game_library(
     .map_err(|error| format!("恢复游戏库任务失败: {error}"))?
 }
 
-fn apply_metadata_text(game: &mut model::Game, localized: localization::LocalizedMetadata) {
+fn apply_metadata_text(
+    game: &mut model::Game,
+    mut localized: localization::LocalizedMetadata,
+) -> Vec<String> {
     let full = localized.candidate;
-    let description_updated = !full.description.trim().is_empty();
+    // Keep the displayed description, its original and the attribution together.
+    // A failed first import still has the source text available for reading.
+    let keep_description = localized.description_incomplete && !game.description.trim().is_empty();
+    if keep_description {
+        localized
+            .warnings
+            .push("已保留已有介绍和翻译来源，可稍后重新匹配资料".into());
+    }
+    let description_updated = !keep_description && !full.description.trim().is_empty();
     let tags_updated = !full.tags.is_empty();
     let description_source = if description_updated {
         &localized.translation_source
@@ -792,6 +843,7 @@ fn apply_metadata_text(game: &mut model::Game, localized: localization::Localize
     }
     game.metadata_source = full.source;
     game.metadata_id = full.source_id;
+    localized.warnings
 }
 
 fn merge_candidate(mut full: MetadataCandidate, fallback: &MetadataCandidate) -> MetadataCandidate {
@@ -886,6 +938,201 @@ mod tests {
         (temp, backend)
     }
 
+    fn start_test_session(backend: &Arc<Mutex<Backend>>, started_at: u64) -> (String, PathBuf) {
+        let mut state = lock_backend(backend);
+        let game_id = state.store.library.games[0].id.clone();
+        state.store.library.sessions.push(PlaySession {
+            id: "tracked".into(),
+            game_id: game_id.clone(),
+            started_at,
+            ended_at: None,
+            duration_seconds: 0,
+            kind: PlaySessionKind::Tracked,
+            interrupted: false,
+        });
+        state
+            .store
+            .library
+            .heartbeats
+            .insert("tracked".into(), started_at);
+        state
+            .active_processes
+            .insert(game_id.clone(), "tracked".into());
+        state.save().unwrap();
+        (game_id, state.store.data_dir.join("game-library.json"))
+    }
+
+    #[test]
+    fn clock_rollback_cannot_end_a_session_before_it_started() {
+        let (_temp, backend) = test_backend();
+        let started_at = unix_ms() + 86_400_000;
+        let (game_id, path) = start_test_session(&backend, started_at);
+        finish_monitored_session(&backend, &game_id, "tracked", false, || {
+            panic!("unexpected retry")
+        });
+        let mut state = lock_backend(&backend);
+        assert!(!state.has_active_game(&game_id));
+        let view = state.snapshot().unwrap();
+        assert_eq!(view.sessions[0].ended_at, Some(started_at));
+        assert_eq!(view.sessions[0].duration_seconds, 0);
+        assert!(view.active_game_ids.is_empty());
+        let saved: model::PersistedLibrary =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.sessions, view.sessions);
+        assert!(saved.heartbeats.is_empty());
+    }
+
+    #[test]
+    fn failed_finish_keeps_an_ended_session_and_retries_only_if_still_current() {
+        for replace_before_retry in [false, true] {
+            let (_temp, backend) = test_backend();
+            let (game_id, path) = start_test_session(&backend, unix_ms() - 10_000);
+            let held = path.with_extension("held");
+            let backup = path.with_extension("json.bak");
+            let before = std::fs::read(&path).unwrap();
+            // A temporarily unavailable primary must not be silently recreated.
+            std::fs::rename(&path, &held).unwrap();
+            let mut retried = false;
+            finish_monitored_session(&backend, &game_id, "tracked", true, || {
+                retried = true;
+                let mut state = backend.try_lock().expect("retry delay must release lock");
+                let view = state.snapshot().unwrap();
+                assert!(!state.has_active_game(&game_id));
+                assert!(view.active_game_ids.is_empty());
+                assert!(view.sessions[0].ended_at.is_some());
+                assert!(view.sessions[0].interrupted);
+                assert!(state.store.library.heartbeats.is_empty());
+                store::validate_library(&state.store.library).unwrap();
+                assert!(!path.exists());
+                std::fs::rename(&held, &path).unwrap();
+                if replace_before_retry {
+                    state
+                        .store
+                        .transaction(|library| {
+                            library.sessions.clear();
+                            library.games[0].title = "Replacement".into();
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            });
+            assert!(retried);
+            let saved: model::PersistedLibrary =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved, lock_backend(&backend).store.library);
+            assert_eq!(std::fs::read(backup).unwrap(), before);
+            if replace_before_retry {
+                assert!(saved.sessions.is_empty());
+                assert_eq!(saved.games[0].title, "Replacement");
+            } else {
+                assert!(saved.sessions[0].ended_at.is_some());
+                assert!(saved.sessions[0].interrupted);
+            }
+        }
+    }
+
+    #[test]
+    fn existing_library_takes_precedence_over_a_fresh_directory() {
+        let temp = test_support::TestDir::new("library-existing-fallback");
+        let preferred = temp.path().join("preferred");
+        let fallback = temp.path().join("fallback");
+        let mut original = GameStore::open(fallback.clone()).unwrap();
+        original
+            .library
+            .games
+            .push(Game::imported("Saved".into(), String::new(), String::new()));
+        original.save().unwrap();
+        drop(original);
+        let mut store = open_store_candidates(vec![preferred.clone(), fallback.clone()]).unwrap();
+        assert_eq!(store.data_dir, fallback);
+        assert_eq!(store.snapshot().unwrap().games[0].title, "Saved");
+        assert!(!preferred.exists());
+    }
+
+    #[test]
+    fn unreadable_library_or_backup_stays_in_place_until_repaired() {
+        for file in ["game-library.json", "game-library.json.bak"] {
+            let temp = test_support::TestDir::new("library-retry");
+            let preferred = temp.path().join("preferred");
+            let fallback = temp.path().join("fallback");
+            std::fs::create_dir_all(&preferred).unwrap();
+            let path = preferred.join(file);
+            std::fs::write(&path, "broken").unwrap();
+            let mut store =
+                open_store_candidates(vec![preferred.clone(), fallback.clone()]).unwrap();
+            assert_eq!(store.data_dir, preferred);
+            assert!(store.snapshot().is_err());
+            assert!(store.ensure_writable().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+            assert!(!fallback.exists());
+
+            std::fs::write(
+                &path,
+                r#"{"version":1,"games":[{"id":"1","title":"Recovered"}]}"#,
+            )
+            .unwrap();
+            assert_eq!(store.snapshot().unwrap().games[0].title, "Recovered");
+            store.ensure_writable().unwrap();
+            assert!(!fallback.exists());
+        }
+    }
+
+    #[test]
+    fn read_only_library_does_not_get_replaced_by_another_directory() {
+        let temp = test_support::TestDir::new("library-future");
+        let preferred = temp.path().join("preferred");
+        let fallback = temp.path().join("fallback");
+        std::fs::create_dir_all(&preferred).unwrap();
+        let path = preferred.join("game-library.json");
+        let original = r#"{"version":2,"games":[{"id":"1","title":"Future"}],"unknown":true}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut store = open_store_candidates(vec![preferred.clone(), fallback.clone()]).unwrap();
+        assert_eq!(store.data_dir, preferred);
+        let snapshot = store.snapshot().unwrap();
+        assert!(snapshot.read_only_reason.is_some());
+        assert_eq!(snapshot.games[0].title, "Future");
+        assert!(store.ensure_writable().is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        assert!(!fallback.exists());
+    }
+
+    #[test]
+    fn read_only_snapshots_never_count_offline_time_as_a_running_game() {
+        let temp = test_support::TestDir::new("library-read-only-heartbeats");
+        let path = temp.path().join("game-library.json");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "unknown": "keep",
+            "games": [{"id":"g", "title":"Game"}, {"id":"h", "title":"Other"}],
+            "sessions": [
+                {"id":"s1", "gameId":"g", "startedAt":1000, "endedAt":null,
+                 "durationSeconds":0, "kind":"tracked", "interrupted":false},
+                {"id":"s2", "gameId":"h", "startedAt":3000, "endedAt":null,
+                 "durationSeconds":4, "kind":"tracked", "interrupted":false}
+            ],
+            "heartbeats": {"s1":6000}
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut backend = Backend {
+            store: GameStore::open(temp.path().clone()).unwrap(),
+            active_processes: HashMap::new(),
+        };
+        let first = backend.snapshot().unwrap();
+        assert!(first.read_only_reason.is_some());
+        assert!(first.active_game_ids.is_empty());
+        assert!(first.sessions.iter().all(|session| session.interrupted));
+        assert_eq!(first.sessions[0].ended_at, Some(6000));
+        assert_eq!(first.sessions[0].duration_seconds, 5);
+        assert_eq!(first.games[0].total_play_seconds, 5);
+        assert_eq!(first.sessions[1].ended_at, Some(7000));
+        assert_eq!(first.sessions[1].duration_seconds, 4);
+        assert_eq!(first.games[1].total_play_seconds, 4);
+        assert_eq!(backend.snapshot().unwrap(), first);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!temp.path().join("game-library.json.bak").exists());
+    }
+
     #[test]
     fn manual_records_recompute_aggregates_and_deletion_restores_them() {
         let (_temp, backend) = test_backend();
@@ -933,10 +1180,11 @@ mod tests {
                 "description": "", "tags": [{ "name": "校园", "original": "School", "source": "vndb" }]
             })).unwrap(),
             description_original: String::new(),
+            description_incomplete: false,
             translation_source: "内置标签词库".into(),
             warnings: vec![],
         };
-        apply_metadata_text(game, localized);
+        assert!(apply_metadata_text(game, localized).is_empty());
         assert_eq!(game.description, "原有中文介绍");
         assert_eq!(game.description_original, "Previous English description");
         assert_eq!(game.translation_source, "MyMemory；内置标签词库");

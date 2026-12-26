@@ -67,6 +67,7 @@ const props = defineProps<{
   initialGameId: string
   initialDate: string
   saving: boolean
+  readOnly: boolean
   error: string
 }>()
 
@@ -91,7 +92,7 @@ const form = reactive({
 })
 
 const durationSeconds = computed(() => Math.max(0, Number(form.hours || 0) * 3600 + Number(form.minutes || 0) * 60))
-const canSubmit = computed(() => !!form.gameId && !!form.date && !!form.time &&
+const canSubmit = computed(() => !props.readOnly && !!form.gameId && !!form.date && !!form.time &&
   Number.isInteger(form.hours) && form.hours >= 0 && form.hours <= 99 &&
   Number.isInteger(form.minutes) && form.minutes >= 0 && form.minutes <= 59 && durationSeconds.value > 0)
 

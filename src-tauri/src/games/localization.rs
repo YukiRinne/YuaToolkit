@@ -22,6 +22,7 @@ static GLOSSARY: OnceLock<HashMap<String, String>> = OnceLock::new();
 pub(crate) struct LocalizedMetadata {
     pub(crate) candidate: MetadataCandidate,
     pub(crate) description_original: String,
+    pub(crate) description_incomplete: bool,
     pub(crate) translation_source: String,
     pub(crate) warnings: Vec<String>,
 }
@@ -42,7 +43,7 @@ impl LocalizationClient {
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(8))
             .redirect(Policy::none())
-            .user_agent("YuaToolkit/0.2.0")
+            .user_agent(concat!("YuaToolkit/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| format!("创建中文翻译客户端失败: {error}"))?;
         let cache_path = data_dir.join("translation-cache.zh-CN.json");
@@ -58,29 +59,38 @@ impl LocalizationClient {
         })
     }
 
-    pub(crate) fn localize(&mut self, mut candidate: MetadataCandidate) -> LocalizedMetadata {
+    pub(crate) fn localize(&mut self, candidate: MetadataCandidate) -> LocalizedMetadata {
+        let localized = LocalizedMetadata::with_translator(candidate, |text, language| {
+            self.translate(text, language)
+        });
+        self.persist_cache();
+        localized
+    }
+}
+
+impl LocalizedMetadata {
+    pub(crate) fn offline(candidate: MetadataCandidate, error: String) -> Self {
+        // The bundled glossary and already-Chinese paragraphs work without HTTP.
+        Self::with_translator(candidate, |_, _| Err(error.clone()))
+    }
+
+    fn with_translator(
+        mut candidate: MetadataCandidate,
+        translate: impl FnMut(&str, &str) -> Result<String, String>,
+    ) -> Self {
         let mut warnings = Vec::new();
-        let mut description_original = String::new();
-        let mut description_translated = false;
         let mut tags_translated = false;
-        candidate.description = plain_text(&candidate.description);
-        if !candidate.description.is_empty() {
-            let original = candidate.description.clone();
-            let description = self.localize_description(&original);
-            if description.attempted {
-                description_original = original;
-            }
-            candidate.description = description.text;
-            description_translated = description.translated > 0;
-            if description.failed > 0 {
-                let detail = description
-                    .first_error
-                    .unwrap_or_else(|| "翻译服务暂不可用".into());
-                warnings.push(format!(
-                    "介绍部分未完成汉化，已保留 {} 个原始段落：{}",
-                    description.failed, detail
-                ));
-            }
+        let original = plain_text(&candidate.description);
+        let description = Self::localize_description(&original, translate);
+        candidate.description = description.text;
+        if description.failed > 0 {
+            let detail = description
+                .first_error
+                .unwrap_or_else(|| "翻译服务暂不可用".into());
+            warnings.push(format!(
+                "介绍部分未完成汉化，{} 个原始段落翻译失败：{}",
+                description.failed, detail
+            ));
         }
 
         let glossary = glossary();
@@ -111,16 +121,26 @@ impl LocalizationClient {
                 .unwrap_or(&tag.name);
             originals.insert(normalize_tag(canonical))
         });
-        self.persist_cache();
-        LocalizedMetadata {
+        Self {
             candidate,
-            description_original,
-            translation_source: translation_source_label(description_translated, tags_translated),
+            description_original: if description.attempted {
+                original
+            } else {
+                String::new()
+            },
+            description_incomplete: description.failed > 0,
+            translation_source: translation_source_label(
+                description.translated > 0,
+                tags_translated,
+            ),
             warnings,
         }
     }
 
-    fn localize_description(&mut self, text: &str) -> DescriptionLocalization {
+    fn localize_description(
+        text: &str,
+        mut translate: impl FnMut(&str, &str) -> Result<String, String>,
+    ) -> DescriptionLocalization {
         let mut localized = DescriptionLocalization::default();
         for line in text.split_inclusive('\n') {
             let (prefix, paragraph, suffix) = split_layout(line);
@@ -130,7 +150,7 @@ impl LocalizationClient {
                 continue;
             }
             localized.attempted = true;
-            match self.translate(paragraph, language.expect("checked language")) {
+            match translate(paragraph, language.expect("checked language")) {
                 Ok(translated) => {
                     localized.text.push_str(prefix);
                     localized.text.push_str(&translated);
@@ -148,7 +168,9 @@ impl LocalizationClient {
         }
         localized
     }
+}
 
+impl LocalizationClient {
     fn translate(&mut self, text: &str, language: &str) -> Result<String, String> {
         let mut translated = String::new();
         for chunk in translation_chunks(text) {
@@ -208,7 +230,8 @@ impl LocalizationClient {
                 ("mt", "1"),
             ])
             .send()
-            .map_err(|error| format!("中文翻译请求失败: {error}"))?;
+            // The URL contains the source paragraph and warnings are persisted.
+            .map_err(|error| format!("中文翻译请求失败: {}", error.without_url()))?;
         let status = response.status();
         let mut bytes = Vec::new();
         response
@@ -606,7 +629,7 @@ fn plain_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::games::test_support::TestDir;
+    use crate::games::{apply_metadata_text, model::Game, store::GameStore, test_support::TestDir};
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -843,11 +866,85 @@ mod tests {
             "  第一段。\n\n这是中文段落。\n\nSecond English paragraph.\n\nThird English paragraph."
         );
         assert_eq!(localized.description_original, description);
+        assert!(localized.description_incomplete);
         assert_eq!(localized.translation_source, "MyMemory");
         assert_eq!(localized.warnings.len(), 1);
         assert!(localized.warnings[0].contains("部分未完成"));
         assert!(localized.warnings[0].contains("2 个原始段落"));
         assert_eq!(client.cache.len(), 1);
+    }
+
+    #[test]
+    fn partial_translation_failure_and_retry_preserve_the_description_as_a_unit() {
+        let temp = TestDir::new("translation-apply-retry");
+        let mut store = GameStore::open(temp.path().clone()).unwrap();
+        let mut game = Game::imported("Title".into(), String::new(), String::new());
+        game.description = "已有的中文介绍。".into();
+        game.description_original = "Previous description.".into();
+        game.translation_source = "原译者".into();
+        let original = "First English paragraph.\nSecond English paragraph.";
+        let incoming = candidate(original, &[("Yuri", None)]);
+        let (endpoint, server) = translation_server(vec![
+            StubReply::Json(translation_body("第一段。")),
+            StubReply::HttpError(503),
+        ]);
+        let localized = test_client(temp.path(), endpoint).localize(incoming.clone());
+        assert_eq!(server.join().unwrap().len(), 2);
+        game.metadata_warnings = apply_metadata_text(&mut game, localized);
+        store.library.games.push(game);
+        store.save().unwrap();
+        drop(store);
+
+        let mut store = GameStore::open(temp.path().clone()).unwrap();
+        let game = &mut store.library.games[0];
+        assert_eq!(game.description, "已有的中文介绍。");
+        assert_eq!(game.description_original, "Previous description.");
+        assert_eq!(game.translation_source, "原译者；内置标签词库");
+        assert_eq!(game.tags[0].name, "百合");
+        assert!(game
+            .metadata_warnings
+            .iter()
+            .any(|warning| warning.contains("保留已有介绍")));
+
+        // The successful paragraph is cached; only the second one needs a retry.
+        let (endpoint, server) =
+            translation_server(vec![StubReply::Json(translation_body("第二段。"))]);
+        let localized = test_client(temp.path(), endpoint).localize(incoming);
+        assert_eq!(server.join().unwrap().len(), 1);
+        game.metadata_warnings = apply_metadata_text(game, localized);
+        assert!(game.metadata_warnings.is_empty());
+        assert_eq!(game.description, "第一段。\n第二段。");
+        assert_eq!(game.description_original, original);
+        assert_eq!(game.translation_source, "MyMemory；内置标签词库");
+    }
+
+    #[test]
+    fn unavailable_translator_preserves_existing_text_and_keeps_source_for_first_import() {
+        let mut game = Game::imported("Title".into(), String::new(), String::new());
+        let english = "A story about friendship.";
+        let offline = || LocalizedMetadata::offline(candidate(english, &[]), "offline".into());
+        assert!(!apply_metadata_text(&mut game, offline()).is_empty());
+        assert_eq!(game.description, english);
+        assert_eq!(game.description_original, english);
+        assert!(game.translation_source.is_empty());
+
+        game.description = "之前的中文介绍。".into();
+        game.description_original = "Earlier original.".into();
+        game.translation_source = "MyMemory".into();
+        let warnings = apply_metadata_text(&mut game, offline());
+        assert!(warnings.iter().any(|warning| warning.contains("offline")));
+        assert_eq!(game.description, "之前的中文介绍。");
+        assert_eq!(game.description_original, "Earlier original.");
+        assert_eq!(game.translation_source, "MyMemory");
+
+        let chinese = LocalizedMetadata::offline(
+            candidate("来源自带的中文。", &[("School", None)]),
+            "offline".into(),
+        );
+        assert!(apply_metadata_text(&mut game, chinese).is_empty());
+        assert_eq!(game.description, "来源自带的中文。");
+        assert!(game.description_original.is_empty());
+        assert_eq!(game.translation_source, "内置标签词库");
     }
 
     #[test]
@@ -943,12 +1040,23 @@ mod tests {
         let mut client = test_client(temp.path(), endpoint);
         let result = client.localize(candidate(description, &[("Underwater Archaeology", None)]));
         assert_eq!(result.candidate.description, description);
+        assert!(result.description_incomplete);
         assert_eq!(result.description_original, description);
         assert_eq!(result.candidate.tags[0].name, "Underwater Archaeology");
         assert_eq!(result.translation_source, "");
         assert_eq!(result.warnings.len(), 1);
         assert!(result.warnings[0].contains("部分未完成"));
+        assert!(!result.warnings[0].contains("?q="));
         assert!(client.cache.is_empty());
+        let mut game = Game::imported("Title".into(), String::new(), String::new());
+        game.description = "自写介绍。".into();
+        let warnings = apply_metadata_text(&mut game, result);
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("保留已有介绍")));
+        assert_eq!(game.description, "自写介绍。");
+        assert!(game.description_original.is_empty());
+        assert!(game.translation_source.is_empty());
     }
 
     #[test]

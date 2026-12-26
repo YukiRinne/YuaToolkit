@@ -264,7 +264,12 @@ const searchKeyword = computed({
   set: (value: string) => { if (isGamePage.value) gameStore.keyword = value; else store.keyword = value },
 })
 const statusText = computed(() => {
-  if (isGamePage.value) return gameStore.loading ? '正在读取游戏库…' : gameStore.error ? '游戏库更新失败，请重试' : `游戏库已就绪 · ${gameStore.games.length} 部作品${gameStore.activeGameIds.length ? ` · ${gameStore.activeGameIds.length} 部运行中` : ''}`
+  if (isGamePage.value) {
+    if (gameStore.loading) return '正在读取游戏库…'
+    if (gameStore.error) return '游戏库更新失败，请重试'
+    if (gameStore.readOnlyReason) return `游戏库为只读 · ${gameStore.games.length} 部作品`
+    return `游戏库已就绪 · ${gameStore.games.length} 部作品${gameStore.activeGameIds.length ? ` · ${gameStore.activeGameIds.length} 部运行中` : ''}`
+  }
   return store.loading ? '正在扫描工具…' : store.error ? '扫描失败，请重试' : `工具库已就绪 · ${addedTools.value.length} 个工具`
 })
 const pageHeading = computed(() => store.currentNav === 'home' ? '工具箱' : store.currentNav === 'unpack' ? '解包工具库' : '立绘合成工具库')

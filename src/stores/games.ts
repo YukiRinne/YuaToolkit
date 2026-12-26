@@ -46,7 +46,10 @@ function errorMessage(error: unknown): string {
 export const useGameStore = defineStore('games', () => {
   const snapshot = ref<LibrarySnapshot>(cloneLibrarySnapshot(EMPTY_LIBRARY))
   const loading = ref(false)
-  const error = ref('')
+  const readError = ref('')
+  const actionError = ref('')
+  const error = computed(() => readError.value || actionError.value)
+  const readOnlyReason = computed(() => readError.value || snapshot.value.readOnlyReason || '')
   const keyword = ref('')
   const selectedId = ref('')
   const view = ref<'stage' | 'collection' | 'calendar'>('collection')
@@ -57,7 +60,6 @@ export const useGameStore = defineStore('games', () => {
   const importMetadataJobs = ref<ImportMetadataJob[]>([])
   const importMetadataJob = computed(() => importMetadataJobs.value[0] ?? null)
   const importMetadataSummary = ref<{ total: number; matched: number; skipped: number; incomplete: number } | null>(null)
-  let metadataWorkerRunning = false
 
   let refreshPromise: Promise<boolean> | null = null
   let refreshRequestId = 0
@@ -104,17 +106,22 @@ export const useGameStore = defineStore('games', () => {
   )
 
   function setError(value: unknown): void {
-    error.value = errorMessage(value)
+    actionError.value = errorMessage(value)
   }
 
   function clearError(): void {
-    error.value = ''
+    actionError.value = ''
+  }
+
+  function requireWritableLibrary(): void {
+    if (readOnlyReason.value) throw new Error(readOnlyReason.value)
   }
 
   function installSnapshot(value: LibrarySnapshot, invalidateRefresh = false): void {
     assertLibrarySnapshot(value)
     const clean = cloneLibrarySnapshot(value)
     snapshot.value = clean
+    readError.value = ''
     if (invalidateRefresh) {
       libraryRevision += 1
       refreshGeneration += 1
@@ -124,6 +131,17 @@ export const useGameStore = defineStore('games', () => {
       !clean.games.some(game => game.id === selectedId.value)
     ) {
       selectedId.value = ''
+    }
+    // An editor or a refresh can remove the target while the search is still in flight.
+    if (importMetadataJobs.value.length) {
+      const known = new Set(clean.games.map(game => game.id))
+      const remaining = importMetadataJobs.value.filter(job => known.has(job.gameId))
+      const skipped = importMetadataJobs.value.length - remaining.length
+      if (skipped) {
+        importMetadataJobs.value = remaining
+        if (importMetadataSummary.value) importMetadataSummary.value.skipped += skipped
+      }
+      if (importMetadataJob.value?.status === 'queued') void processImportMetadata()
     }
   }
 
@@ -160,7 +178,7 @@ export const useGameStore = defineStore('games', () => {
         const isCurrent =
           requestGeneration === refreshGeneration &&
           requestRevision === libraryRevision
-        if (isCurrent) setError(cause)
+        if (isCurrent) readError.value = errorMessage(cause) || '无法读取游戏库，请重试。'
         return false
       } finally {
         if (refreshRequestId === requestId) {
@@ -191,10 +209,14 @@ export const useGameStore = defineStore('games', () => {
     action: () => Promise<T>,
     apply: (result: T) => void
   ): Promise<T> {
+    requireWritableLibrary()
     libraryRevision += 1
     refreshGeneration += 1
 
-    const operation = mutationQueue.then(action)
+    const operation = mutationQueue.then(() => {
+      requireWritableLibrary()
+      return action()
+    })
     mutationQueue = operation.then(
       () => undefined,
       () => undefined
@@ -225,6 +247,7 @@ export const useGameStore = defineStore('games', () => {
 
   async function importFiles(): Promise<boolean> {
     try {
+      requireWritableLibrary()
       const paths = await pickGameFiles()
       if (paths.length === 0) {
         clearError()
@@ -247,6 +270,7 @@ export const useGameStore = defineStore('games', () => {
 
   async function importFolder(): Promise<boolean> {
     try {
+      requireWritableLibrary()
       const folder = await pickGameFolder()
       if (folder === null) {
         clearError()
@@ -304,7 +328,7 @@ export const useGameStore = defineStore('games', () => {
       if (!game || known.has(id)) continue
       known.add(id)
       importMetadataJobs.value.push({
-        gameId: id, query: game.title, candidates: [], status: 'queued', needsChoice: false, error: ''
+        gameId: id, query: game.title, candidates: [], warnings: [], status: 'queued', needsChoice: false, error: ''
       })
       importMetadataSummary.value!.total += 1
     }
@@ -326,61 +350,53 @@ export const useGameStore = defineStore('games', () => {
   }
 
   async function processImportMetadata(): Promise<void> {
-    if (metadataWorkerRunning) return
-    metadataWorkerRunning = true
-    try {
-      while (importMetadataJobs.value.length) {
-        const job = importMetadataJobs.value[0]
-        if (job.status !== 'queued') break
-        if (!games.value.some(game => game.id === job.gameId)) {
-          finishImportMetadata(job, false)
-          continue
-        }
-        job.status = 'searching'
-        try {
-          const result = await searchImportGameMetadata(job.gameId)
-          job.query = result.query || job.query
-          job.candidates = result.candidates
-          if (!games.value.some(game => game.id === job.gameId)) {
-            finishImportMetadata(job, false)
-            continue
-          }
-          // Even similarly named results from different sources need an explicit choice.
-          if (result.candidates.length !== 1) {
-            job.status = 'choosing'
-            job.needsChoice = true
-            if (!result.candidates.length) job.error = '未找到游戏资料，可以修改关键词继续搜索，或跳过本次匹配。'
-            break
-          }
-          job.status = 'applying'
-          await match(job.gameId, result.candidates[0])
-          finishImportMetadata(job, true)
-        } catch (cause) {
+    while (!readOnlyReason.value && importMetadataJob.value?.status === 'queued') {
+      // Claim the current job synchronously. Removing it lets the next one start
+      // immediately, even when the previous network request has not settled.
+      const job = importMetadataJob.value
+      job.status = 'searching'
+      try {
+        const result = await searchImportGameMetadata(job.gameId)
+        if (importMetadataJob.value !== job) return
+        job.query = result.query || job.query
+        job.candidates = result.candidates
+        job.warnings = result.warnings
+        // A single hit is conclusive only if every source answered.
+        if (readOnlyReason.value || result.candidates.length !== 1 || result.warnings.length) {
           job.status = 'choosing'
           job.needsChoice = true
-          job.error = errorMessage(cause)
-          clearError()
-          break
+          if (!result.candidates.length && !result.warnings.length) job.error = '未找到游戏资料，可以修改关键词继续搜索，或跳过本次匹配。'
+          return
         }
+        job.status = 'applying'
+        await match(job.gameId, result.candidates[0])
+        finishImportMetadata(job, true)
+      } catch (cause) {
+        if (importMetadataJob.value !== job) return
+        job.status = 'choosing'
+        job.needsChoice = true
+        job.error = errorMessage(cause) === readOnlyReason.value ? '' : errorMessage(cause)
+        clearError()
+        return
       }
-    } finally {
-      metadataWorkerRunning = false
     }
   }
 
   async function applyImportMetadata(candidate: MetadataCandidate): Promise<boolean> {
     const job = importMetadataJobs.value[0]
-    if (!job || job.status !== 'choosing') return false
+    if (!job || job.status !== 'choosing' || readOnlyReason.value) return false
     job.status = 'applying'
     job.error = ''
     try {
       await match(job.gameId, candidate)
+      if (importMetadataJob.value !== job) return false
       finishImportMetadata(job, true)
       void processImportMetadata()
       return true
     } catch (cause) {
+      if (importMetadataJob.value !== job) return false
       job.status = 'choosing'
-      job.error = errorMessage(cause)
+      job.error = errorMessage(cause) === readOnlyReason.value ? '' : errorMessage(cause)
       clearError()
       return false
     }
@@ -455,6 +471,7 @@ export const useGameStore = defineStore('games', () => {
 
   async function exportBackup(): Promise<boolean> {
     try {
+      requireWritableLibrary()
       const exported = await exportGameLibrary()
       if (exported) clearError()
       return exported
@@ -478,8 +495,9 @@ export const useGameStore = defineStore('games', () => {
   async function loadDemo(): Promise<void> {
     try {
       if (isTauri()) throw new Error('演示游戏库仅用于浏览器预览')
+      requireWritableLibrary()
       const demo = createDemoLibrary()
-      saveBrowserLibrary(demo)
+      if (!saveBrowserLibrary(demo)) throw new Error('浏览器游戏库保存失败。')
       ingest(demo)
       selectedId.value = demo.games[0]?.id ?? ''
     } catch (cause) {
@@ -496,6 +514,8 @@ export const useGameStore = defineStore('games', () => {
     dataDir,
     loading,
     error,
+    readError,
+    readOnlyReason,
     keyword,
     selectedId,
     selectedGame,

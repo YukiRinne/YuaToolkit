@@ -14,17 +14,18 @@ after(() => rmSync(dir, { recursive: true, force: true }))
 const outfile = path.join(dir, 'api.mjs')
 await esbuild.build({
   stdin: {
-    contents: "export * from './src/api/games'; export { calls, reply } from '@tauri-apps/api/tauri'",
+    contents: "export * from './src/api/games'; export { calls, reply } from '@tauri-apps/api/core'",
     loader: 'ts', resolveDir: root
   },
   bundle: true, platform: 'node', format: 'esm', target: 'node18', outfile,
   plugins: [{
     name: 'game-ipc',
     setup(build) {
-      build.onResolve({ filter: /^@tauri-apps\/api\/tauri$/ }, () => ({ path: 'ipc', namespace: 'stub' }))
+      build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({ path: 'ipc', namespace: 'stub' }))
       build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
         contents: [
           'export const calls = []',
+          'export function isTauri() { return !!globalThis.window?.__TAURI_INTERNALS__ }',
           'let result',
           'export function reply(value) { result = value }',
           'export function convertFileSrc(value) { return value }',

@@ -1,20 +1,20 @@
 [package]
 name = "yua-toolkit"
-version = "0.4.0"
+version = "0.5.0"
 description = "A Galgame Toolkit"
 authors = ["you"]
 license = ""
 repository = ""
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.92"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [build-dependencies]
-tauri-build = { version = "1.5", features = [] }
+tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "1.5", features = ["protocol-asset"] }
+tauri = { version = "=2.13.1", features = ["protocol-asset"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "json", "default-tls"] }
@@ -28,6 +28,5 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.48", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [features]
-# this feature is used for production builds or when `devPath` points to a directory
-# DO NOT REMOVE!!
+# The Tauri CLI enables this for production builds of the embedded frontend.
 custom-protocol = ["tauri/custom-protocol"]

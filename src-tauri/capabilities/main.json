@@ -1,0 +1,15 @@
+{
+  "identifier": "main",
+  "description": "Allow the local main window to invoke the workbench commands.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "workbench-tools",
+    "game-library",
+    "game-files",
+    "game-metadata",
+    "game-backups"
+  ]
+}

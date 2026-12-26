@@ -1,46 +1,44 @@
 {
-  "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/dev/tooling/cli/schema.json",
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "YuaToolkit",
+  "mainBinaryName": "YuaToolkit",
+  "version": "0.5.0",
+  "identifier": "com.yuToolkit.app",
   "build": {
     "beforeDevCommand": "pnpm run dev",
     "beforeBuildCommand": "pnpm run build",
-    "devPath": "http://localhost:1420",
-    "distDir": "../dist"
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
   },
-  "package": {
-    "productName": "YuaToolkit",
-    "version": "0.4.0"
-  },
-  "tauri": {
-    "allowlist": {
-      "all": false,
-      "protocol": {
-        "all": false,
-        "asset": true,
-        "assetScope": []
-      }
-    },
-    "bundle": {
-      "active": true,
-      "useLocalToolsDir": true,
-      "targets": "all",
-      "identifier": "com.yuToolkit.app",
-      "resources": [
-        "../public/third-party-notices/gal-launcher.txt",
-        "../public/third-party-notices/game-tags.NOTICE.md",
-        "../public/third-party-notices/VNDBTranslatorLib.LICENSE.txt"
-      ],
-      "icon": [
-        "icons/32x32.png",
-        "icons/128x128.png",
-        "icons/128x128@2x.png",
-        "icons/icon.icns",
-        "icons/icon.ico"
-      ]
-    },
+  "app": {
+    "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data: https://lain.bgm.tv https://s.vndb.org https://t.vndb.org; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'",
-      "devCsp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data: https://lain.bgm.tv https://s.vndb.org https://t.vndb.org; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; object-src 'none'; base-uri 'self'"
-    },
-    "windows": []
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data: https://lain.bgm.tv https://s.vndb.org https://t.vndb.org; connect-src ipc: https://ipc.localhost; object-src 'none'; base-uri 'self'",
+      "devCsp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data: https://lain.bgm.tv https://s.vndb.org https://t.vndb.org; connect-src ipc: https://ipc.localhost http://localhost:1420 ws://localhost:1420; object-src 'none'; base-uri 'self'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      },
+      "capabilities": [
+        "main"
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "useLocalToolsDir": true,
+    "targets": "all",
+    "resources": [
+      "../public/third-party-notices/gal-launcher.txt",
+      "../public/third-party-notices/game-tags.NOTICE.md",
+      "../public/third-party-notices/VNDBTranslatorLib.LICENSE.txt"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

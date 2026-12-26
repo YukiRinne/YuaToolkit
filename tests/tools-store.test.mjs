@@ -71,13 +71,14 @@ function tauriStubPlugin() {
   return {
     name: 'tauri-stub',
     setup(build) {
-      build.onResolve({ filter: /^@tauri-apps\/api\/tauri$/ }, () => ({
+      build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({
         path: 'tauri-api',
         namespace: 'test-stub'
       }))
       build.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({
         loader: 'js',
         contents: `
+          export function isTauri() { return !!globalThis.window?.__TAURI_INTERNALS__ }
           export async function invoke(command, args) {
             if (globalThis.window?.__TAURI_INTERNALS__?.invoke) return window.__TAURI_INTERNALS__.invoke(command, args)
             throw new Error('unexpected Tauri invoke')

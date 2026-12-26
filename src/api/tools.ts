@@ -1,16 +1,8 @@
-import { invoke } from '@tauri-apps/api/tauri'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { Tool } from '../types/tool'
 
-/**
- * 是否运行在 Tauri 壳里。
- * 不在壳里时（比如直接 `pnpm dev` 用浏览器打开）走 mock，
- * 这样界面开发不用每次都编译 Rust。
- */
-export function isTauri(): boolean {
-  if (typeof window === 'undefined') return false
-  const w = window as unknown as Record<string, unknown>
-  return '__TAURI_IPC__' in w || '__TAURI__' in w || '__TAURI_INTERNALS__' in w
-}
+// 浏览器直接打开工作台时使用本地演示数据。
+export { isTauri }
 
 /** 仅在浏览器调试时使用的假数据，和 tools/ 下的工具清单保持一致。 */
 const MOCK_TOOLS: Tool[] = [

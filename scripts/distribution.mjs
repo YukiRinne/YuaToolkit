@@ -137,9 +137,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [destination, publicDir, override, version, architecture, toolManifest] = process.argv.slice(2)
   try {
     const { resources } = stageDistribution({ root: process.cwd(), destination, publicDir, version, architecture, toolManifest })
-    // Tauri 1 appends each source basename to the configured directory.
-    const targets = Object.fromEntries(Object.entries(resources).map(([file, target]) => [file, path.posix.dirname(target)]))
-    writeFileSync(override, json({ tauri: { bundle: { resources: targets } } }), { flag: 'wx' })
+    // Tauri 2 maps each individual source file to its complete destination path.
+    writeFileSync(override, json({ bundle: { resources } }), { flag: 'wx' })
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1

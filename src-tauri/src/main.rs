@@ -28,9 +28,12 @@ use tools::ToolRoot;
 /// 3. 可执行文件同级 tools/
 /// 4. 开发环境下回退到项目根目录的 tools/
 fn tool_roots(app: &AppHandle) -> Vec<ToolRoot> {
-    let resolver = app.path_resolver();
-    let user_tools = resolver.app_data_dir().map(|dir| dir.join("tools"));
-    let resource_tools = resolver.resolve_resource("../tools");
+    let resolver = app.path();
+    let user_tools = resolver.app_data_dir().ok().map(|dir| dir.join("tools"));
+    // v1 安装包中的 ../tools 会映射到资源目录的 _up_/tools。
+    let resource_tools = resolver
+        .resolve("../tools", tauri::path::BaseDirectory::Resource)
+        .ok();
     let exe_tools = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|parent| parent.join("tools")));
@@ -136,10 +139,10 @@ async fn reveal_tool(app: AppHandle, id: String, revision: String) -> Result<(),
 #[tauri::command]
 async fn open_tools_dir(app: AppHandle) -> Result<(), String> {
     let target = app
-        .path_resolver()
+        .path()
         .app_data_dir()
         .map(|dir| dir.join("tools"))
-        .ok_or_else(|| "无法确定用户工具目录（应用数据目录不可用）".to_string())?;
+        .map_err(|error| format!("无法确定用户工具目录: {error}"))?;
     tauri::async_runtime::spawn_blocking(move || {
         std::fs::create_dir_all(&target).map_err(|e| format!("创建目录失败: {}", e))?;
         tools::reveal(&target)
@@ -292,8 +295,7 @@ fn path_error(action: &str, path: &Path, error: std::io::Error) -> String {
 
 fn main() {
     let context = tauri::generate_context!();
-    let identifier = context.config().tauri.bundle.identifier.clone();
-    let data_dir = match resolve_webview_data_dir(&identifier) {
+    let data_dir = match resolve_webview_data_dir(&context.config().identifier) {
         Ok(dir) => Some(dir),
         Err(error) => {
             eprintln!("[YuaToolkit] WebView2 数据目录解析失败: {}", error);
@@ -304,7 +306,7 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             // 首次运行时创建用户工具目录（失败不致命，只是用户得自己建）
-            if let Some(dir) = app.handle().path_resolver().app_data_dir() {
+            if let Ok(dir) = app.path().app_data_dir() {
                 if let Err(e) = std::fs::create_dir_all(dir.join("tools")) {
                     println!("[YuaToolkit] 用户工具目录创建失败（不影响启动）: {}", e);
                 }
@@ -312,7 +314,7 @@ fn main() {
 
             let app_handle = app.handle();
             let game_state = games::initialize(
-                &app_handle,
+                app_handle,
                 data_dir.as_ref().map(|dir| dir.join("game-data")),
             )?;
             let managed_art_dir = game_state.managed_art_dir();
@@ -324,12 +326,21 @@ fn main() {
 
             // 手动建窗口：配置里的 windows 数组已清空，
             // 这样才能把 WebView2 的数据目录指到我们挑好的位置。
-            let mut builder =
-                tauri::WindowBuilder::new(app, "main", tauri::WindowUrl::App("index.html".into()))
-                    .title("YuaToolkit")
-                    .inner_size(1200.0, 800.0)
-                    .min_inner_size(800.0, 600.0)
-                    .resizable(true);
+            let mut builder = tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("YuaToolkit")
+            .inner_size(1200.0, 800.0)
+            .min_inner_size(800.0, 600.0)
+            .resizable(true);
+
+            // 与 v1 的 https://tauri.localhost 同源，保留已写入的 localStorage 偏好。
+            #[cfg(windows)]
+            {
+                builder = builder.use_https_scheme(true);
+            }
 
             if let Some(dir) = &data_dir {
                 builder = builder.data_directory(dir.clone());
@@ -394,6 +405,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn desktop_commands_only_allow_the_local_main_window() {
+        use tauri::ipc::Origin;
+
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = context.runtime_authority_mut();
+        let remote = Origin::Remote {
+            url: "https://example.invalid/".parse().unwrap(),
+        };
+        let permissions: serde_json::Value =
+            serde_json::from_str(include_str!("../permissions/workbench.json")).unwrap();
+        for group in permissions["permission"].as_array().unwrap() {
+            for command in group["commands"]["allow"].as_array().unwrap() {
+                let name = command.as_str().unwrap();
+                let allowed = |window, origin| {
+                    authority
+                        .resolve_access(name, window, window, origin)
+                        .is_some()
+                };
+                assert!(allowed("main", &Origin::Local), "{name}");
+                assert!(!allowed("other", &Origin::Local), "{name}");
+                assert!(!allowed("main", &remote), "{name}");
+            }
+        }
+        assert!(authority
+            .resolve_access("plugin:window|create", "main", "main", &Origin::Local)
+            .is_none());
     }
 
     #[test]

@@ -25,10 +25,10 @@ mod test_support;
 
 use service::LibraryService;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 pub(crate) fn initialize(app: &AppHandle, fallback: Option<PathBuf>) -> Result<GameState, String> {
-    let mut candidates: Vec<PathBuf> = app.path_resolver().app_data_dir().into_iter().collect();
+    let mut candidates: Vec<PathBuf> = app.path().app_data_dir().into_iter().collect();
     candidates.extend(fallback);
     GameState::start(store::GameStore::open_candidates(candidates)?)
 }

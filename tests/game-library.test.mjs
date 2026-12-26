@@ -32,7 +32,7 @@ function tauriStubPlugin() {
   return {
     name: 'game-tauri-stub',
     setup(build) {
-      build.onResolve({ filter: /^@tauri-apps\/api\/tauri$/ }, () => ({
+      build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({
         path: 'tauri-api',
         namespace: 'game-tauri-stub'
       }))
@@ -40,6 +40,7 @@ function tauriStubPlugin() {
         loader: 'js',
         contents: `
           let response
+          export function isTauri() { return !!globalThis.window?.__TAURI_INTERNALS__ }
           export function setResponse(value) { response = value }
           export async function invoke(command) {
             if (response !== undefined) return response
@@ -887,7 +888,7 @@ test('IPC snapshot and search validation retain read-only reasons and require ex
   globalThis.window = { __TAURI_INTERNALS__: {} }
   const api = await importBundle('game-ipc-errors', {
     stdin: {
-      contents: "export * from './src/api/games'; export { setResponse } from '@tauri-apps/api/tauri'",
+      contents: "export * from './src/api/games'; export { setResponse } from '@tauri-apps/api/core'",
       loader: 'ts', resolveDir: root
     },
     plugins: [tauriStubPlugin()]
@@ -918,7 +919,7 @@ test('metadata dialog keeps a manual choice and an active search across same-gam
   const { content } = compileScript(descriptor, { id: 'metadata-dialog' })
   const bundle = await importBundle('game-metadata-dialog', {
     stdin: {
-      contents: content + "\nexport { reactive, nextTick, effectScope } from 'vue'; export { setResponse } from '@tauri-apps/api/tauri'; export { useGameStore } from '../../stores/games'; export { createPinia, setActivePinia } from 'pinia'",
+      contents: content + "\nexport { reactive, nextTick, effectScope } from 'vue'; export { setResponse } from '@tauri-apps/api/core'; export { useGameStore } from '../../stores/games'; export { createPinia, setActivePinia } from 'pinia'",
       loader: 'ts', resolveDir: path.dirname(filename)
     },
     plugins: [tauriStubPlugin(), {

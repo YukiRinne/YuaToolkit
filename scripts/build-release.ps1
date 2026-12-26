@@ -54,12 +54,11 @@ try {
     $config = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
     $cargoText = Get-Content -LiteralPath 'src-tauri/Cargo.toml' -Raw
     $cargoVersion = [regex]::Match($cargoText, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-    $cargoName = [regex]::Match($cargoText, '(?m)^name\s*=\s*"([^"]+)"').Groups[1].Value
     $version = $package.version
     if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
         throw "Invalid package version: $version"
     }
-    if ($version -ne $config.package.version -or $version -ne $cargoVersion) {
+    if ($version -ne $config.version -or $version -ne $cargoVersion) {
         throw 'package.json, Cargo.toml and tauri.conf.json must have the same version.'
     }
 
@@ -82,7 +81,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve Cargo build output.' }
     $metadata = $metadataText | ConvertFrom-Json
     $binaryDir = Join-Path $metadata.target_directory 'release'
-    $exePath = Join-Path $binaryDir ($config.package.productName + '.exe')
+    if ($config.mainBinaryName -cne $config.productName -or $config.productName -cne 'YuaToolkit') {
+        throw 'The installer and portable application must both use YuaToolkit.exe.'
+    }
+    $exePath = Join-Path $binaryDir ($config.productName + '.exe')
 
     $builtAt = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8))
     $releaseRoot = Join-Path $projectRoot 'Release'
@@ -125,12 +127,9 @@ try {
         if ($Installer) {
             & pnpm.cmd exec tauri build --ci --config $override -- --locked
         } else {
-            & pnpm.cmd exec tauri build --ci --config $override --bundles none -- --locked
+            & pnpm.cmd exec tauri build --ci --config $override --no-bundle -- --locked
         }
         if ($LASTEXITCODE -ne 0) { throw 'Tauri Release build failed.' }
-    }
-    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-        $exePath = Join-Path $binaryDir "$cargoName.exe"
     }
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Release executable is missing: $exePath"

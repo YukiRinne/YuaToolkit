@@ -26,6 +26,7 @@ dist-ssr
 
 # Tauri
 src-tauri/target
+src-tauri/gen/schemas/
 Release/
 
 # WebView2 运行时数据目录（可写位置回退时可能落在程序目录）

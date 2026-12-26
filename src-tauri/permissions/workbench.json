@@ -1,0 +1,64 @@
+{
+  "permission": [
+    {
+      "identifier": "workbench-tools",
+      "description": "List and open registered local tools and their folders.",
+      "commands": {
+        "allow": [
+          "list_tools",
+          "launch_tool",
+          "reveal_tool",
+          "open_tools_dir"
+        ]
+      }
+    },
+    {
+      "identifier": "game-library",
+      "description": "View and edit the local library, launch games and maintain play records.",
+      "commands": {
+        "allow": [
+          "get_game_library",
+          "import_games",
+          "update_game",
+          "remove_game",
+          "launch_game",
+          "reveal_game",
+          "add_play_record",
+          "delete_play_record"
+        ]
+      }
+    },
+    {
+      "identifier": "game-files",
+      "description": "Choose local game files and artwork using native dialogs.",
+      "commands": {
+        "allow": [
+          "pick_game_files",
+          "pick_game_folder",
+          "pick_game_image"
+        ]
+      }
+    },
+    {
+      "identifier": "game-metadata",
+      "description": "Search and apply provider metadata.",
+      "commands": {
+        "allow": [
+          "search_game_metadata",
+          "search_import_game_metadata",
+          "apply_game_metadata"
+        ]
+      }
+    },
+    {
+      "identifier": "game-backups",
+      "description": "Export and restore a library using native dialogs.",
+      "commands": {
+        "allow": [
+          "export_game_library",
+          "import_game_library"
+        ]
+      }
+    }
+  ]
+}

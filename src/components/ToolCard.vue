@@ -84,7 +84,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { convertFileSrc } from '@tauri-apps/api/tauri'
+import { convertFileSrc } from '@tauri-apps/api/core'
 import { toolIconText, type Tool } from '../types/tool'
 import { isTauri } from '../api/tools'
 

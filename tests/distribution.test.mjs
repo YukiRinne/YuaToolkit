@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -45,8 +46,20 @@ test('base distribution works without local tool files and only embeds approved 
   assert.deepEqual(list(publicDir), ['brand/yuatoolkit.png', 'favicon.png', ...inventory.files.map(file => file.path)].sort())
   assert.ok(!list(destination).some(file => file.startsWith('tools/')))
   const config = JSON.parse(readFileSync(path.join(project, 'src-tauri/tauri.conf.json')))
-  const defaults = (config.tauri ?? config).bundle.resources
+  const defaults = config.bundle.resources
   assert.deepEqual(defaults.toSorted(), inventory.files.map(file => '../public/' + file.path).sort())
+})
+
+test('Tauri 2 receives individual file destinations for root and nested installer resources', t => {
+  const { root, destination, publicDir, sample } = fixture(t)
+  sample()
+  const override = path.join(root, 'tauri.release.json')
+  execFileSync(process.execPath, [path.join(project, 'scripts/distribution.mjs'), destination, publicDir,
+    override, '1.2.3', 'x64', path.join(root, 'packaging/tools.json')], { cwd: root })
+  const resources = Object.fromEntries(list(destination).map(name => ['../portable/' + name, name]))
+  assert.equal(resources['../portable/README.txt'], 'README.txt')
+  assert.equal(resources['../portable/tools/sample/bin/shared.dll'], 'tools/sample/bin/shared.dll')
+  assert.deepEqual(JSON.parse(readFileSync(override)), { bundle: { resources } })
 })
 
 test('full distribution reports all unapproved tools and never falls back to an incomplete bundle', t => {
